@@ -75,6 +75,8 @@ A game section applies when its name is the value of `HAQENGINE_PROFILE`, or els
 
 Every 10 seconds the log shows, per swapchain, the real and output frame rates, the spread of real frame intervals, the added delay, HaqEngine's GPU time, and how often it fell back to a real frame (scene cuts, still screens). A large interval spread means the game itself is delivering frames unevenly.
 
+At 1 MB the log moves to `haqengine.log.1`, replacing the previous one, and a new log starts, so at most about 2 MB is kept.
+
 ## Known limits
 
 - Fast-moving thin details (hair, cloth edges) can flicker briefly on quick camera turns where an object uncovers the background.
