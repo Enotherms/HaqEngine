@@ -13,8 +13,8 @@ Version 0.1, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in Steam
 On the Deck, in desktop mode or over SSH:
 
 ```sh
-tar -xzf haqengine-0.1.0-x86_64-linux.tar.gz
-sh haqengine-0.1.0-x86_64-linux/install.sh
+tar -xzf haqengine-0.1.1-x86_64-linux.tar.gz
+sh haqengine-0.1.1-x86_64-linux/install.sh
 ```
 
 This copies `libhaqengine.so` to `~/.local/lib` and writes the layer manifest to `~/.local/share/vulkan/implicit_layer.d/haqengine.json`. Nothing outside your home folder is touched. `uninstall.sh` removes both files.
