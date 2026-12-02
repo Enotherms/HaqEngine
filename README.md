@@ -6,9 +6,17 @@ It is tuned for the Deck's GPU: the default Battery mode costs about 2 ms of GPU
 
 ## Status
 
-Version 0.1, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in SteamOS gaming mode with Wuthering Waves, Monster Hunter Wilds and Arknights: Endfield through Proton. Other Vulkan games, including DirectX games running through DXVK or vkd3d-proton, should work but are untested.
+Version 0.1.1, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in SteamOS gaming mode with Wuthering Waves, Monster Hunter Wilds and Arknights: Endfield through Proton. Other Vulkan games, including DirectX games running through DXVK or vkd3d-proton, should work but are untested.
 
 ## Install
+
+### With HaqGen
+
+[HaqGen](https://github.com/Enotherms/HaqGen) 0.1.5 or newer installs HaqEngine from its Quick Access panel: press **Install HaqEngine** in the **Engine (experimental)** row. HaqGen downloads the release it is pinned to, checks its checksum and installs it, and offers **Update HaqEngine** when it ships a newer version. Then choose **HaqEngine** per game; HaqGen sets the launch variables below for you.
+
+<img src="assets/haqgen-engine.png" width="260" alt="HaqGen's Engine row with HaqEngine selected, next to presets and the FPS cap">
+
+### By hand
 
 On the Deck, in desktop mode or over SSH:
 
@@ -108,6 +116,7 @@ BUILD="cargo zigbuild" TARGET=x86_64-unknown-linux-gnu.2.28 sh scripts/package.s
 | `crates/haqengine-gpu-tests` | A headless test runner that checks each GPU pass against the CPU reference on a real GPU |
 | `third_party/fidelityfx` | Unmodified AMD FidelityFX SDK shaders used by Quality mode |
 | `scripts` | Packaging, install and uninstall scripts |
+| `assets` | Images used in this README |
 
 The GPU tests need a Vulkan device, so they run on the Deck: build `haqengine-gpu-tests`, copy it over and run it (`--filter <name>` selects cases).
 
