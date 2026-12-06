@@ -1,18 +1,25 @@
 //! `conf.toml`: per-game mode and multiplier, read at start and again whenever the file changes.
 
 use crate::pacing::MAX_MULTIPLIER;
-use crate::settings::Mode;
+use crate::settings::{parse_cadence, Cadence, Mode, REFRESH_RANGE};
 
 /// Settings one section of the file gives; unset keys fall through to the next level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Profile {
     pub mode: Option<Mode>,
     pub multiplier: Option<u32>,
+    pub cadence: Option<Cadence>,
+    pub refresh: Option<u32>,
 }
 
 impl Profile {
     fn over(self, base: Profile) -> Profile {
-        Profile { mode: self.mode.or(base.mode), multiplier: self.multiplier.or(base.multiplier) }
+        Profile {
+            mode: self.mode.or(base.mode),
+            multiplier: self.multiplier.or(base.multiplier),
+            cadence: self.cadence.or(base.cadence),
+            refresh: self.refresh.or(base.refresh),
+        }
     }
 }
 
@@ -60,7 +67,8 @@ fn parse_value(raw: &str) -> Option<Value> {
 }
 
 /// Parses the supported subset of TOML: `[default]` and `[game."name"]` sections holding
-/// `mode = "battery" | "copy" | "quality"` and `multiplier = 1..=4`, with `#` comments. Unknown
+/// `mode = "battery" | "copy" | "quality"`, `multiplier = 1..=4`, `cadence = "fixed" | "auto"` and
+/// `refresh = 20..=240`, with `#` comments. Unknown
 /// sections and keys are skipped with a note; a malformed line or a bad mode or multiplier is an
 /// error naming its line number, so a half-finished edit never replaces good settings.
 pub fn parse_config(text: &str) -> Result<(FileConfig, Vec<String>), String> {
@@ -100,6 +108,16 @@ pub fn parse_config(text: &str) -> Result<(FileConfig, Vec<String>), String> {
                 None => return Err(format!("line {n}: unknown mode {t:?}")),
             },
             ("multiplier", Value::Number(m)) if (1..=MAX_MULTIPLIER as i64).contains(&m) => profile.multiplier = Some(m as u32),
+            ("cadence", Value::Text(t)) => match parse_cadence(&t) {
+                Some(c) => profile.cadence = Some(c),
+                None => return Err(format!("line {n}: unknown cadence {t:?}, expected \"fixed\" or \"auto\"")),
+            },
+            ("refresh", Value::Number(hz)) if u32::try_from(hz).is_ok_and(|h| REFRESH_RANGE.contains(&h)) => {
+                profile.refresh = Some(hz as u32)
+            }
+            ("cadence" | "refresh", _) => {
+                return Err(format!("line {n}: bad {key}, expected cadence = \"fixed\" | \"auto\" or refresh = 20..240"))
+            }
             ("mode" | "multiplier", _) => {
                 return Err(format!(
                     "line {n}: bad {key}, expected mode = \"battery\" | \"copy\" | \"quality\" or multiplier = 1..{MAX_MULTIPLIER}"
@@ -128,6 +146,8 @@ pub fn resolve(file: Option<&FileConfig>, process: &str, profile_env: Option<&st
 pub struct Live {
     pub mode: Mode,
     pub multiplier: u32,
+    pub cadence: Cadence,
+    pub refresh: Option<u32>,
 }
 
 /// Applies a re-read file to the running settings. A file that failed to parse keeps `current`; a
@@ -145,7 +165,15 @@ pub fn apply_reload(current: Live, reloaded: Result<Profile, String>, cap: u32) 
     let multiplier = wanted.min(cap.max(1));
     let note =
         (multiplier < wanted).then(|| format!("multiplier {wanted} applies after the game recreates its swapchain; using {multiplier}"));
-    (Live { mode: profile.mode.unwrap_or(Mode::Battery), multiplier }, note)
+    (
+        Live {
+            mode: profile.mode.unwrap_or(Mode::Battery),
+            multiplier,
+            cadence: profile.cadence.unwrap_or_default(),
+            refresh: profile.refresh,
+        },
+        note,
+    )
 }
 
 /// The shortest time between two looks at the config file.
@@ -237,9 +265,9 @@ mode = "quality"
     #[test]
     fn parses_default_and_game_sections() {
         let c = parsed(SAMPLE);
-        assert_eq!(c.default, Profile { mode: Some(Mode::Battery), multiplier: Some(2) });
+        assert_eq!(c.default, Profile { mode: Some(Mode::Battery), multiplier: Some(2), ..Profile::default() });
         assert_eq!(c.games.len(), 2);
-        assert_eq!(c.games[0], ("Client-Win64-Shipping".to_string(), Profile { mode: None, multiplier: Some(3) }));
+        assert_eq!(c.games[0], ("Client-Win64-Shipping".to_string(), Profile { mode: None, multiplier: Some(3), ..Profile::default() }));
         assert_eq!(c.games[1].1.mode, Some(Mode::Quality));
     }
 
@@ -278,8 +306,11 @@ mode = "quality"
     #[test]
     fn game_matches_truncated_comm() {
         let c = parsed(SAMPLE);
-        assert_eq!(resolve(Some(&c), "Client-Win64-Sh", None), Profile { mode: Some(Mode::Battery), multiplier: Some(3) });
-        assert_eq!(resolve(Some(&c), "vkcube", None), Profile { mode: Some(Mode::Battery), multiplier: Some(2) });
+        assert_eq!(
+            resolve(Some(&c), "Client-Win64-Sh", None),
+            Profile { mode: Some(Mode::Battery), multiplier: Some(3), ..Profile::default() }
+        );
+        assert_eq!(resolve(Some(&c), "vkcube", None), Profile { mode: Some(Mode::Battery), multiplier: Some(2), ..Profile::default() });
         assert_eq!(resolve(None, "vkcube", None), Profile::default());
     }
 
@@ -307,7 +338,7 @@ mode = "quality"
 
     #[test]
     fn bad_config_keeps_previous() {
-        let current = Live { mode: Mode::Battery, multiplier: 3 };
+        let current = Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None };
         let (live, note) = apply_reload(current, Err("line 2: missing =".into()), 3);
         assert_eq!(live, current);
         assert!(note.unwrap().contains("line 2"));
@@ -315,17 +346,17 @@ mode = "quality"
 
     #[test]
     fn reload_applies_profile_and_falls_back_to_built_in() {
-        let current = Live { mode: Mode::Battery, multiplier: 3 };
-        let (live, note) = apply_reload(current, Ok(Profile { mode: Some(Mode::Copy), multiplier: Some(2) }), 3);
-        assert_eq!((live, note), (Live { mode: Mode::Copy, multiplier: 2 }, None));
+        let current = Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None };
+        let (live, note) = apply_reload(current, Ok(Profile { mode: Some(Mode::Copy), multiplier: Some(2), ..Profile::default() }), 3);
+        assert_eq!((live, note), (Live { mode: Mode::Copy, multiplier: 2, cadence: Cadence::Fixed, refresh: None }, None));
         let (live, _) = apply_reload(current, Ok(Profile::default()), 3);
-        assert_eq!(live, Live { mode: Mode::Battery, multiplier: 1 });
+        assert_eq!(live, Live { mode: Mode::Battery, multiplier: 1, cadence: Cadence::Fixed, refresh: None });
     }
 
     #[test]
     fn multiplier_above_cap_is_clamped_with_note() {
-        let current = Live { mode: Mode::Battery, multiplier: 2 };
-        let (live, note) = apply_reload(current, Ok(Profile { mode: None, multiplier: Some(4) }), 2);
+        let current = Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None };
+        let (live, note) = apply_reload(current, Ok(Profile { mode: None, multiplier: Some(4), ..Profile::default() }), 2);
         assert_eq!(live.multiplier, 2);
         assert!(note.unwrap().contains("multiplier 4 applies after the game recreates its swapchain"));
     }
@@ -391,6 +422,47 @@ mode = "quality"
         assert_eq!(w.poll(look(2)), None, "still being written");
         assert_eq!(w.poll(look(3)).as_deref(), Some("[default]\nmultiplier = 3\n"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_reads_cadence_and_refresh() {
+        let c = parsed("[default]\ncadence = \"auto\"\n[game.\"MonsterHunterWi\"]\nrefresh = 60\n");
+        assert_eq!(c.default.cadence, Some(Cadence::Auto));
+        let p = resolve(Some(&c), "MonsterHunterWi", None);
+        assert_eq!((p.cadence, p.refresh), (Some(Cadence::Auto), Some(60)));
+    }
+
+    #[test]
+    fn config_rejects_bad_cadence_and_refresh() {
+        assert!(parse_config("[default]\ncadence = \"smooth\"\n").unwrap_err().contains("line 2"));
+        assert!(parse_config("[default]\ncadence = 1\n").unwrap_err().contains("line 2"));
+        assert!(parse_config("[default]\nrefresh = 10\n").unwrap_err().contains("line 2"));
+        assert!(parse_config("[default]\nrefresh = 241\n").unwrap_err().contains("line 2"));
+        assert!(parse_config("[default]\nrefresh = -60\n").unwrap_err().contains("line 2"));
+    }
+
+    #[test]
+    fn env_cadence_overrides_file() {
+        let c = parsed("[default]\ncadence = \"auto\"\nrefresh = 90\n");
+        let s = Settings::from_lookup_and_file(|_: &str| None, Some(&c), "game");
+        assert_eq!((s.cadence, s.refresh), (Cadence::Auto, Some(90)));
+        let env = |k: &str| match k {
+            "HAQENGINE_CADENCE" => Some("fixed".to_string()),
+            "HAQENGINE_REFRESH" => Some("60".to_string()),
+            _ => None,
+        };
+        let s = Settings::from_lookup_and_file(env, Some(&c), "game");
+        assert_eq!((s.cadence, s.refresh), (Cadence::Fixed, Some(60)));
+    }
+
+    #[test]
+    fn reload_carries_cadence_and_refresh() {
+        let current = Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None };
+        let p = Profile { multiplier: Some(3), cadence: Some(Cadence::Auto), refresh: Some(60), ..Profile::default() };
+        let (live, _) = apply_reload(current, Ok(p), 4);
+        assert_eq!((live.cadence, live.refresh), (Cadence::Auto, Some(60)));
+        let (live, _) = apply_reload(live, Ok(Profile::default()), 4);
+        assert_eq!((live.cadence, live.refresh), (Cadence::Fixed, None));
     }
 
     #[test]

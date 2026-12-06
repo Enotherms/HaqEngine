@@ -13,6 +13,29 @@ pub enum Mode {
     Quality,
 }
 
+/// How the multiplier is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Cadence {
+    /// The configured multiplier, always.
+    #[default]
+    Fixed,
+    /// The whole multiplier, up to the configured one, whose real frame rate the game holds at the
+    /// display's refresh.
+    Auto,
+}
+
+/// The lowest and highest refresh rate `HAQENGINE_REFRESH` and `refresh` accept.
+pub const REFRESH_RANGE: std::ops::RangeInclusive<u32> = 20..=240;
+
+/// The cadence name used in the file and in `HAQENGINE_CADENCE`.
+pub fn parse_cadence(name: &str) -> Option<Cadence> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "fixed" => Some(Cadence::Fixed),
+        "auto" => Some(Cadence::Auto),
+        _ => None,
+    }
+}
+
 /// Settings HaqEngine reads once when it loads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -37,6 +60,12 @@ pub struct Settings {
     pub measure_note: Option<String>,
     /// `HAQENGINE_TIMING=1`: log Battery's GPU time per phase.
     pub timing: bool,
+    /// `HAQENGINE_CADENCE`: fixed (default) or auto.
+    pub cadence: Cadence,
+    /// `HAQENGINE_REFRESH`: the display refresh in hertz, instead of measuring it.
+    pub refresh: Option<u32>,
+    /// Set when `HAQENGINE_CADENCE` or `HAQENGINE_REFRESH` held an unknown value.
+    pub cadence_note: Option<String>,
 }
 
 impl Settings {
@@ -70,7 +99,39 @@ impl Settings {
         let measure_note = measure_note(measure, multiplier);
         let timing =
             matches!(get("HAQENGINE_TIMING").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("on") | Some("true"));
-        Settings { log_path, multiplier, multiplier_note, mode, mode_note, config_notes: Vec::new(), pacing, measure, measure_note, timing }
+        let mut cadence_note = None;
+        let cadence = match get("HAQENGINE_CADENCE").filter(|v| !v.trim().is_empty()) {
+            None => Cadence::Fixed,
+            Some(v) => parse_cadence(&v).unwrap_or_else(|| {
+                cadence_note = Some(format!("unknown HAQENGINE_CADENCE {v:?}; using fixed"));
+                Cadence::Fixed
+            }),
+        };
+        let refresh = match get("HAQENGINE_REFRESH").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => None,
+            Some(v) => match v.parse::<u32>() {
+                Ok(hz) if REFRESH_RANGE.contains(&hz) => Some(hz),
+                _ => {
+                    cadence_note = Some(format!("unknown HAQENGINE_REFRESH {v:?}; measuring the refresh instead"));
+                    None
+                }
+            },
+        };
+        Settings {
+            log_path,
+            multiplier,
+            multiplier_note,
+            mode,
+            mode_note,
+            config_notes: Vec::new(),
+            pacing,
+            measure,
+            measure_note,
+            timing,
+            cadence,
+            refresh,
+            cadence_note,
+        }
     }
 }
 
@@ -81,7 +142,14 @@ impl Settings {
         let profile = crate::config::resolve(file, process, get("HAQENGINE_PROFILE").as_deref().filter(|p| !p.is_empty()));
         let set = |k: &str| get(k).is_some_and(|v| !v.trim().is_empty());
         let (mode_set, multiplier_set) = (set("HAQENGINE_MODE"), set("HAQENGINE_MULTIPLIER"));
+        let (cadence_set, refresh_set) = (set("HAQENGINE_CADENCE"), set("HAQENGINE_REFRESH"));
         let mut s = Settings::from_lookup(get);
+        if !cadence_set {
+            s.cadence = profile.cadence.unwrap_or_default();
+        }
+        if !refresh_set {
+            s.refresh = profile.refresh;
+        }
         if !mode_set {
             s.mode = profile.mode.unwrap_or(Mode::Battery);
         }
@@ -100,6 +168,7 @@ impl Settings {
             .iter()
             .chain(self.multiplier_note.iter())
             .chain(self.measure_note.iter())
+            .chain(self.cadence_note.iter())
             .chain(self.config_notes.iter())
             .cloned()
             .collect()
@@ -261,6 +330,29 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("cpy")));
         assert!(notes.iter().any(|n| n.contains("\"9\"")));
         assert!(Settings::from_lookup(env(&[])).notes().is_empty());
+    }
+
+    #[test]
+    fn cadence_defaults_to_fixed_without_refresh() {
+        let s = Settings::from_lookup(env(&[]));
+        assert_eq!((s.cadence, s.refresh), (Cadence::Fixed, None));
+        assert!(s.cadence_note.is_none());
+    }
+
+    #[test]
+    fn cadence_and_refresh_parse() {
+        let s = Settings::from_lookup(env(&[("HAQENGINE_CADENCE", "Auto"), ("HAQENGINE_REFRESH", " 60 ")]));
+        assert_eq!((s.cadence, s.refresh), (Cadence::Auto, Some(60)));
+    }
+
+    #[test]
+    fn bad_cadence_and_refresh_are_noted() {
+        let s = Settings::from_lookup(env(&[("HAQENGINE_CADENCE", "smooth")]));
+        assert_eq!(s.cadence, Cadence::Fixed);
+        assert!(s.notes().iter().any(|n| n.contains("smooth")));
+        let s = Settings::from_lookup(env(&[("HAQENGINE_REFRESH", "500")]));
+        assert_eq!(s.refresh, None);
+        assert!(s.notes().iter().any(|n| n.contains("500")));
     }
 
     #[test]
