@@ -88,7 +88,8 @@ fn err(what: &str, r: vk::Result) -> String {
 
 impl Gpu {
     pub fn new(validation: bool) -> Result<Gpu, String> {
-        std::env::remove_var("HAQENGINE");
+        // SAFETY: called once from main before any other thread starts.
+        unsafe { std::env::remove_var("HAQENGINE") };
         unsafe {
             let entry = ash::Entry::load().map_err(|e| format!("cannot load Vulkan: {e}"))?;
             let mut layers = Vec::new();

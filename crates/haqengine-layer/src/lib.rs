@@ -30,7 +30,7 @@ use std::ffi::{c_char, CStr};
 /// Layer interface version HaqEngine implements.
 const LAYER_INTERFACE_VERSION: u32 = 2;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkNegotiateLoaderLayerInterfaceVersion(p_version: *mut NegotiateLayerInterface) -> vk::Result {
     guard::guard("vkNegotiateLoaderLayerInterfaceVersion", vk::Result::ERROR_INITIALIZATION_FAILED, || unsafe { negotiate(p_version) })
 }
@@ -64,7 +64,7 @@ fn instance_hook(name: &CStr) -> vk::PFN_vkVoidFunction {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetInstanceProcAddr(instance: vk::Instance, p_name: *const c_char) -> vk::PFN_vkVoidFunction {
     guard::guard("vkGetInstanceProcAddr", None, || unsafe {
         if p_name.is_null() {
@@ -79,7 +79,7 @@ pub unsafe extern "system" fn vkGetInstanceProcAddr(instance: vk::Instance, p_na
     })
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn vkGetDeviceProcAddr(device: vk::Device, p_name: *const c_char) -> vk::PFN_vkVoidFunction {
     guard::guard("vkGetDeviceProcAddr", None, || unsafe {
         if p_name.is_null() {
