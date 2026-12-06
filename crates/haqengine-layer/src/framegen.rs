@@ -10,12 +10,12 @@ use crate::queue::{queue_can_transfer, QUEUES};
 use crate::state::{DeviceData, LOG};
 use ash::vk;
 use ash::vk::Handle;
-use haqengine_core::cadence::{Change, Ladder};
+use haqengine_core::cadence::Ladder;
 use haqengine_core::frame_cap::FrameCap;
 use haqengine_core::frame_change::{is_cut, ChangeCounts, StillBuckets, StillDetector};
-use haqengine_core::load_cap::{combined_cap, LoadCap, RateMeter};
+use haqengine_core::load_cap::{LoadCap, RateMeter};
 use haqengine_core::pacing::pace_target;
-use haqengine_core::{should_log, Cadence, FrameStats, Mode, PackedFormat, MAX_GENERATED};
+use haqengine_core::{should_log, FrameStats, Mode, PackedFormat, MAX_GENERATED};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
@@ -26,8 +26,6 @@ const MAX_WAITS: usize = 16;
 const SLOT_WAIT_NS: u64 = 50_000_000;
 /// Longest wait for the screen before queueing a real frame's presents.
 const PACE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(40);
-/// How often the overlay's panel is rendered again.
-const OVERLAY_REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
 /// How often pacing statistics are logged.
 const LOG_EVERY_MS: u64 = 10_000;
 
@@ -433,38 +431,6 @@ impl FrameGen {
         LOG.log(&format!("swapchain {id}: now {:?} {}x", st.mode, shown_multiplier(st.mode, m)));
     }
 
-    /// Feeds one real frame to the automatic cadence and applies a multiplier change it makes.
-    /// Battery only: Quality and copy mode make one generated frame at any multiplier.
-    fn cadence_step(&self, st: &mut GenState, id: u64, start: Instant, live: haqengine_core::config::Live) {
-        if live.cadence != Cadence::Auto || st.configured_multiplier < 2 || st.mode != Mode::Battery {
-            st.ladder = None;
-            return;
-        }
-        if st.ladder.is_none() {
-            let ladder = Ladder::new(st.configured_multiplier, CADENCE_START);
-            st.live_multiplier = effective_multiplier(ladder.multiplier(), self.multiplier);
-            st.ladder = Some(ladder);
-        }
-        let measured = st.watch.as_ref().and_then(|w| w.refresh_hz());
-        let Some(hz) = cadence_refresh(live.refresh, measured) else {
-            if cadence_unavailable(st.watch_off, st.stats.real) && !st.cadence_off_logged {
-                st.cadence_off_logged = true;
-                LOG.log(&format!(
-                    "swapchain {id}: cadence stays at {}x (no display refresh known; set refresh in conf.toml to choose it)",
-                    st.live_multiplier
-                ));
-            }
-            return;
-        };
-        let Some(last) = st.stats.last_present else { return };
-        let work = start.saturating_duration_since(last);
-        let Some(ladder) = st.ladder.as_mut() else { return };
-        if let Some(c) = ladder.frame(start, work, hz) {
-            st.live_multiplier = effective_multiplier(c.to, self.multiplier);
-            LOG.log(&format!("swapchain {id}: {}", cadence_line(&c, hz)));
-        }
-    }
-
     /// Whether this present's frames are tagged and watched (and paced, unless `HAQENGINE_PACING`
     /// is off): the device has present waits, the game does not tag its own presents, and the
     /// watch thread runs (started here on first use).
@@ -539,10 +505,10 @@ impl FrameGen {
         if generation != st.seen_generation {
             self.apply_live(&mut st, id, device, generation, live);
         }
-        self.cadence_step(&mut st, id, start, live);
+        crate::frame_limits::cadence_step(&mut st, id, start, live, self.multiplier);
         st.rate.frame(start);
-        let cap = cap_now(&mut st, id, start, live);
-        let start = hold_to_cap(&mut st, id, cap, start);
+        let cap = crate::frame_limits::cap_now(&mut st, id, start, live);
+        let start = crate::frame_limits::hold_to_cap(&mut st, id, cap, start);
         if st.live_multiplier < 2 {
             return pass(&mut st, false);
         }
@@ -881,7 +847,7 @@ impl FrameGen {
             let mut images = [vk::Image::null(); MAX_GENERATED + 1];
             images[0] = game;
             images[1..=spares.len()].copy_from_slice(spares);
-            self.record_overlay(st, id, device, cmd, slot_index, &images[..=spares.len()]);
+            crate::overlay::record_overlay(st, id, device, cmd, slot_index, &images[..=spares.len()], self.battery_format, self.extent);
         }
         if queries != vk::QueryPool::null() {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, queries, first + stride - 1);
@@ -967,56 +933,6 @@ impl FrameGen {
     }
 
     /// Records copying the game's image into the spare image, leaving both ready to present.
-    /// Draws the status panel onto `images` after the frame's own work. Turns itself off for the
-    /// swapchain, with one log line, when the format or size does not allow it.
-    unsafe fn record_overlay(
-        &self,
-        st: &mut GenState,
-        id: u64,
-        device: &DeviceData,
-        cmd: vk::CommandBuffer,
-        slot: usize,
-        images: &[vk::Image],
-    ) {
-        if st.overlay_off {
-            return;
-        }
-        let bgra = match self.battery_format {
-            Some(PackedFormat::Bgra8) => true,
-            Some(PackedFormat::Rgba8) => false,
-            _ => {
-                st.overlay_off = true;
-                LOG.log(&format!("swapchain {id}: overlay off (needs an 8-bit BGRA or RGBA swapchain)"));
-                return;
-            }
-        };
-        if st.overlay.is_none() {
-            let slots = st.ready.as_ref().map_or(0, |r| r.slots.len());
-            let memory = device.instance.instance.get_physical_device_memory_properties(device.physical_device);
-            match OverlayBuffers::create(&device.device, &memory, slots) {
-                Ok(b) => st.overlay = Some(b),
-                Err(e) => {
-                    st.overlay_off = true;
-                    LOG.log(&format!("swapchain {id}: overlay off (staging buffers: {e:?})"));
-                    return;
-                }
-            }
-        }
-        let now = Instant::now();
-        let stale = st.overlay_panel.as_ref().is_none_or(|(_, at)| now.saturating_duration_since(*at) >= OVERLAY_REFRESH);
-        if stale {
-            let gpu = st.stats.gpu_cost.summary().map(|g| g.mean_ms);
-            let text = haqengine_core::overlay::overlay_text(st.rate.fps(), shown_multiplier(st.mode, st.live_multiplier), gpu);
-            let panel = haqengine_core::overlay::render_panel(&text, haqengine_core::overlay::overlay_scale(self.extent.height));
-            st.overlay_panel = Some((panel, now));
-        }
-        let (Some(buffers), Some((panel, _))) = (st.overlay.as_ref(), st.overlay_panel.as_ref()) else { return };
-        if !buffers.record(&device.device, cmd, slot, panel, bgra, self.extent, images) {
-            st.overlay_off = true;
-            LOG.log(&format!("swapchain {id}: overlay off (the panel does not fit {}x{})", self.extent.width, self.extent.height));
-        }
-    }
-
     unsafe fn record_copy_body(&self, d: &ash::Device, cmd: vk::CommandBuffer, src: vk::Image, dst: vk::Image) {
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let barrier = |image, old, new, src_access, dst_access| {
@@ -1158,71 +1074,6 @@ unsafe fn read_gpu_time(st: &mut GenState, d: &ash::Device, slot_index: usize) {
     }
 }
 
-/// The cap for this frame: the user's `cap`, lowered by the load cap while the GPU stays busier
-/// than `load_cap` percent.
-fn cap_now(st: &mut GenState, id: u64, now: Instant, live: haqengine_core::config::Live) -> u32 {
-    if live.load_cap == 0 {
-        st.load_cap = None;
-        st.load_cap_shown = None;
-        return live.cap;
-    }
-    let Some(reader) = crate::gpu_busy::reader() else {
-        if !st.load_cap_off_logged {
-            st.load_cap_off_logged = true;
-            LOG.log(&format!("swapchain {id}: load cap off (no GPU busy reading on this system)"));
-        }
-        return live.cap;
-    };
-    if st.rate.fps() <= 0.0 {
-        return live.cap;
-    }
-    if st.load_cap.as_ref().is_none_or(|l| l.target() != live.load_cap) {
-        st.load_cap = Some(LoadCap::new(live.load_cap));
-    }
-    let busy = reader.busy();
-    let ceiling = if live.cap > 0 { live.cap } else { *haqengine_core::frame_cap::CAP_RANGE.end() };
-    let fps = st.rate.fps();
-    let load = st.load_cap.as_mut().and_then(|l| l.decide(now, busy, fps, ceiling));
-    if load != st.load_cap_shown {
-        st.load_cap_shown = load;
-        let gpu = busy.map_or("no reading".to_string(), |b| format!("gpu {b:.0}%"));
-        match load {
-            Some(fps) => LOG.log(&format!("swapchain {id}: load cap {fps} fps ({gpu})")),
-            None => LOG.log(&format!("swapchain {id}: load cap released ({gpu})")),
-        }
-    }
-    combined_cap(live.cap, load)
-}
-
-/// Holds this real frame until the engine cap's deadline (`cap_fps` 0 is no cap) and returns when
-/// the rest of the present starts.
-fn hold_to_cap(st: &mut GenState, id: u64, cap_fps: u32, start: Instant) -> Instant {
-    match (cap_fps, st.engine_cap.as_mut()) {
-        (0, None) => return start,
-        (0, Some(_)) => {
-            st.engine_cap = None;
-            LOG.log(&format!("swapchain {id}: engine cap off"));
-            return start;
-        }
-        (fps, Some(c)) if c.fps() != fps => {
-            c.set_fps(fps);
-            LOG.log(&format!("swapchain {id}: engine cap {fps} fps"));
-        }
-        (fps, None) => {
-            st.engine_cap = Some(FrameCap::new(fps));
-            LOG.log(&format!("swapchain {id}: engine cap {fps} fps"));
-        }
-        _ => {}
-    }
-    let Some(cap) = st.engine_cap.as_mut() else { return start };
-    let wait = cap.wait(Instant::now());
-    if wait.is_zero() {
-        return start;
-    }
-    std::thread::sleep(wait);
-    Instant::now()
-}
-
 /// Hands a tagged present that reached the queue to the watch thread.
 fn note_queued(st: &mut GenState, r: vk::Result, present_id: u64, real_start: Option<Instant>) {
     if r != vk::Result::SUCCESS && r != vk::Result::SUBOPTIMAL_KHR {
@@ -1362,38 +1213,6 @@ pub fn change_suffix(cuts: u64, still: u64, buckets: &StillBuckets) -> String {
     format!(", cuts {cuts}, still {still}, {buckets}")
 }
 
-/// The multiplier the automatic cadence starts at: the lowest, so real frames come first and a
-/// higher one is used only when the game cannot hold this one.
-pub const CADENCE_START: u32 = 2;
-
-/// Real frames after which a still-unknown refresh is reported as unavailable.
-pub const REFRESH_WAIT_FRAMES: u64 = 300;
-
-/// Whether the automatic cadence has to give up on measuring the refresh: presents are not watched
-/// for this swapchain, or nothing was measured after [`REFRESH_WAIT_FRAMES`] real frames (the
-/// device has no present waits).
-pub fn cadence_unavailable(watch_off: bool, real_frames: u64) -> bool {
-    watch_off || real_frames >= REFRESH_WAIT_FRAMES
-}
-
-/// The refresh the automatic cadence works with: the configured one, else the measured one.
-pub fn cadence_refresh(configured: Option<u32>, measured: Option<u32>) -> Option<u32> {
-    configured.or(measured)
-}
-
-/// The log text for a cadence change.
-pub fn cadence_line(c: &Change, hz: u32) -> String {
-    format!(
-        "cadence {}x -> {}x (real {:.1} fps; {}x needs {:.1} fps at {hz} Hz{})",
-        c.from,
-        c.to,
-        c.real_fps,
-        c.to,
-        c.need_fps,
-        if c.trial { ", trial" } else { "" }
-    )
-}
-
 /// Frames per real frame a swapchain created for `created` runs when the live setting is `live`.
 pub fn effective_multiplier(live: u32, created: u32) -> u32 {
     live.min(created)
@@ -1493,29 +1312,6 @@ pub fn present_shape_ok(pi: &vk::PresentInfoKHR) -> bool {
 mod tests {
     use super::*;
     use vk::Result as R;
-
-    #[test]
-    fn cadence_refresh_prefers_the_configured_rate() {
-        assert_eq!(cadence_refresh(Some(60), Some(90)), Some(60));
-        assert_eq!(cadence_refresh(None, Some(90)), Some(90));
-        assert_eq!(cadence_refresh(None, None), None);
-    }
-
-    #[test]
-    fn cadence_gives_up_on_refresh_without_a_watch_or_after_a_wait() {
-        assert!(cadence_unavailable(true, 0));
-        assert!(!cadence_unavailable(false, REFRESH_WAIT_FRAMES - 1));
-        assert!(cadence_unavailable(false, REFRESH_WAIT_FRAMES));
-        assert_eq!(Ladder::new(4, CADENCE_START).multiplier(), 2);
-    }
-
-    #[test]
-    fn cadence_line_reads_well() {
-        let c = Change { from: 2, to: 3, real_fps: 26.44, need_fps: 20.0, trial: false };
-        assert_eq!(cadence_line(&c, 60), "cadence 2x -> 3x (real 26.4 fps; 3x needs 20.0 fps at 60 Hz)");
-        let t = Change { from: 3, to: 2, real_fps: 20.0, need_fps: 30.0, trial: true };
-        assert!(cadence_line(&t, 60).ends_with(", trial)"));
-    }
 
     #[test]
     fn game_present_ids_are_found_in_the_chain() {

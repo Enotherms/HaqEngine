@@ -1,8 +1,15 @@
 //! Copies the status panel onto presented images: one small host-visible buffer per frame slot,
 //! filled on the CPU after the slot's fence signals, then copied onto each image of the present.
 
+use crate::framegen::{shown_multiplier, GenState};
+use crate::state::{DeviceData, LOG};
 use ash::vk;
 use haqengine_core::overlay::{panel_size, pixel_bytes, Panel, MAX_CHARS};
+use haqengine_core::PackedFormat;
+use std::time::Instant;
+
+/// How often the overlay's panel is rendered again.
+const OVERLAY_REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Distance of the panel from the image's top-left corner, in pixels.
 pub const MARGIN: u32 = 8;
@@ -144,6 +151,58 @@ impl OverlayBuffers {
             &to_present,
         );
         true
+    }
+}
+
+/// Draws the status panel onto `images` after the frame's own work. Turns itself off for the
+/// swapchain, with one log line, when the format or size does not allow it.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn record_overlay(
+    st: &mut GenState,
+    id: u64,
+    device: &DeviceData,
+    cmd: vk::CommandBuffer,
+    slot: usize,
+    images: &[vk::Image],
+    format: Option<PackedFormat>,
+    extent: vk::Extent2D,
+) {
+    if st.overlay_off {
+        return;
+    }
+    let bgra = match format {
+        Some(PackedFormat::Bgra8) => true,
+        Some(PackedFormat::Rgba8) => false,
+        _ => {
+            st.overlay_off = true;
+            LOG.log(&format!("swapchain {id}: overlay off (needs an 8-bit BGRA or RGBA swapchain)"));
+            return;
+        }
+    };
+    if st.overlay.is_none() {
+        let slots = st.ready.as_ref().map_or(0, |r| r.slots.len());
+        let memory = device.instance.instance.get_physical_device_memory_properties(device.physical_device);
+        match OverlayBuffers::create(&device.device, &memory, slots) {
+            Ok(b) => st.overlay = Some(b),
+            Err(e) => {
+                st.overlay_off = true;
+                LOG.log(&format!("swapchain {id}: overlay off (staging buffers: {e:?})"));
+                return;
+            }
+        }
+    }
+    let now = Instant::now();
+    let stale = st.overlay_panel.as_ref().is_none_or(|(_, at)| now.saturating_duration_since(*at) >= OVERLAY_REFRESH);
+    if stale {
+        let gpu = st.stats.gpu_cost.summary().map(|g| g.mean_ms);
+        let text = haqengine_core::overlay::overlay_text(st.rate.fps(), shown_multiplier(st.mode, st.live_multiplier), gpu);
+        let panel = haqengine_core::overlay::render_panel(&text, haqengine_core::overlay::overlay_scale(extent.height));
+        st.overlay_panel = Some((panel, now));
+    }
+    let (Some(buffers), Some((panel, _))) = (st.overlay.as_ref(), st.overlay_panel.as_ref()) else { return };
+    if !buffers.record(&device.device, cmd, slot, panel, bgra, extent, images) {
+        st.overlay_off = true;
+        LOG.log(&format!("swapchain {id}: overlay off (the panel does not fit {}x{})", extent.width, extent.height));
     }
 }
 

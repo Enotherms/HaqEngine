@@ -6,6 +6,7 @@ pub mod chain;
 pub mod device;
 pub mod extensions;
 pub mod features;
+pub mod frame_limits;
 pub mod framegen;
 pub mod gpu_busy;
 pub mod guard;
