@@ -11,6 +11,7 @@ pub mod gpu_busy;
 pub mod guard;
 pub mod instance;
 pub mod loader_abi;
+pub mod memory;
 pub mod overlay;
 pub mod pipelines;
 pub mod plan;

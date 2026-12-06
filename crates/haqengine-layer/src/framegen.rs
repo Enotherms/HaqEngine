@@ -911,6 +911,11 @@ impl FrameGen {
             }
         };
         if st.quality.is_none() {
+            if let Err(why) = crate::memory::check_generation(device, self.extent) {
+                st.quality_failed = true;
+                LOG.log(&format!("quality mode off for swapchain {id}: {why}; using battery"));
+                return None;
+            }
             let slots = st.ready.as_ref().map_or(0, |r| r.slots.len());
             match QualityResources::create(device, &pipelines, self.extent, format, slots) {
                 Ok(q) => {
@@ -943,6 +948,11 @@ impl FrameGen {
             }
         };
         if st.battery.is_none() {
+            if let Err(why) = crate::memory::check_generation(device, self.extent) {
+                st.battery_failed = true;
+                LOG.log(&format!("battery mode off for swapchain {id}: {why}"));
+                return None;
+            }
             let slots = st.ready.as_ref().map_or(0, |r| r.slots.len());
             match BatteryResources::create(device, &pipelines, self.extent, format, slots, self.max_generated()) {
                 Ok(b) => st.battery = Some(b),
