@@ -10,6 +10,7 @@ pub mod fsr3_flow;
 pub mod fsr3_interp;
 pub mod handle_map;
 pub mod image;
+pub mod load_cap;
 pub mod log;
 pub mod pacing;
 pub mod packed;

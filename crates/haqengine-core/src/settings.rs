@@ -70,6 +70,10 @@ pub struct Settings {
     pub cap: u32,
     /// Set when `HAQENGINE_CAP` held an unknown value.
     pub cap_note: Option<String>,
+    /// `HAQENGINE_LOAD_CAP`: the GPU busy percent the load cap aims for (0 is off).
+    pub load_cap: u32,
+    /// Set when `HAQENGINE_LOAD_CAP` held an unknown value.
+    pub load_cap_note: Option<String>,
 }
 
 impl Settings {
@@ -128,6 +132,13 @@ impl Settings {
                 _ => (0, Some(format!("unknown HAQENGINE_CAP {v:?}; no engine cap"))),
             },
         };
+        let (load_cap, load_cap_note) = match get("HAQENGINE_LOAD_CAP").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => (0, None),
+            Some(v) => match v.parse::<u32>() {
+                Ok(b) if b == 0 || crate::load_cap::LOAD_TARGET_RANGE.contains(&b) => (b, None),
+                _ => (0, Some(format!("unknown HAQENGINE_LOAD_CAP {v:?}; no load cap"))),
+            },
+        };
         Settings {
             log_path,
             multiplier,
@@ -144,6 +155,8 @@ impl Settings {
             cadence_note,
             cap,
             cap_note,
+            load_cap,
+            load_cap_note,
         }
     }
 }
@@ -156,10 +169,13 @@ impl Settings {
         let set = |k: &str| get(k).is_some_and(|v| !v.trim().is_empty());
         let (mode_set, multiplier_set) = (set("HAQENGINE_MODE"), set("HAQENGINE_MULTIPLIER"));
         let (cadence_set, refresh_set) = (set("HAQENGINE_CADENCE"), set("HAQENGINE_REFRESH"));
-        let cap_set = set("HAQENGINE_CAP");
+        let (cap_set, load_cap_set) = (set("HAQENGINE_CAP"), set("HAQENGINE_LOAD_CAP"));
         let mut s = Settings::from_lookup(get);
         if !cap_set {
             s.cap = profile.cap.unwrap_or(0);
+        }
+        if !load_cap_set {
+            s.load_cap = profile.load_cap.unwrap_or(0);
         }
         if !cadence_set {
             s.cadence = profile.cadence.unwrap_or_default();
@@ -187,6 +203,7 @@ impl Settings {
             .chain(self.measure_note.iter())
             .chain(self.cadence_note.iter())
             .chain(self.cap_note.iter())
+            .chain(self.load_cap_note.iter())
             .chain(self.config_notes.iter())
             .cloned()
             .collect()

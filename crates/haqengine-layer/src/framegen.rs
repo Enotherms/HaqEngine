@@ -12,6 +12,7 @@ use ash::vk::Handle;
 use haqengine_core::cadence::{Change, Ladder};
 use haqengine_core::frame_cap::FrameCap;
 use haqengine_core::frame_change::{is_cut, ChangeCounts, StillBuckets, StillDetector};
+use haqengine_core::load_cap::{combined_cap, LoadCap, RateMeter};
 use haqengine_core::pacing::pace_target;
 use haqengine_core::{should_log, Cadence, FrameStats, Mode, PackedFormat, MAX_GENERATED};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,6 +130,14 @@ pub struct GenState {
     pub cadence_off_logged: bool,
     /// Holds real frames to the engine cap while one is set.
     pub engine_cap: Option<FrameCap>,
+    /// Lowers the cap while the GPU is saturated, when `load_cap` is set.
+    pub load_cap: Option<LoadCap>,
+    /// The load cap last logged.
+    pub load_cap_shown: Option<u32>,
+    /// The "no GPU busy reading" line was logged.
+    pub load_cap_off_logged: bool,
+    /// The real frame rate the load cap starts from.
+    pub rate: RateMeter,
 }
 
 /// Which engine recorded a present.
@@ -207,6 +216,10 @@ impl FrameGen {
                 ladder: None,
                 cadence_off_logged: false,
                 engine_cap: None,
+                load_cap: None,
+                load_cap_shown: None,
+                load_cap_off_logged: false,
+                rate: RateMeter::default(),
             }),
         }
     }
@@ -512,7 +525,9 @@ impl FrameGen {
             self.apply_live(&mut st, id, device, generation, live);
         }
         self.cadence_step(&mut st, id, start, live);
-        let start = hold_to_cap(&mut st, id, live.cap, start);
+        st.rate.frame(start);
+        let cap = cap_now(&mut st, id, start, live);
+        let start = hold_to_cap(&mut st, id, cap, start);
         if st.live_multiplier < 2 {
             return pass(&mut st, false);
         }
@@ -1060,6 +1075,42 @@ unsafe fn read_gpu_time(st: &mut GenState, d: &ash::Device, slot_index: usize) {
         let period = ready.timestamp_period_ns;
         st.stats.phases.push(&haqengine_core::phases::phase_durations(&stamps, written, period));
     }
+}
+
+/// The cap for this frame: the user's `cap`, lowered by the load cap while the GPU stays busier
+/// than `load_cap` percent.
+fn cap_now(st: &mut GenState, id: u64, now: Instant, live: haqengine_core::config::Live) -> u32 {
+    if live.load_cap == 0 {
+        st.load_cap = None;
+        st.load_cap_shown = None;
+        return live.cap;
+    }
+    let Some(reader) = crate::gpu_busy::reader() else {
+        if !st.load_cap_off_logged {
+            st.load_cap_off_logged = true;
+            LOG.log(&format!("swapchain {id}: load cap off (no GPU busy reading on this system)"));
+        }
+        return live.cap;
+    };
+    if st.rate.fps() <= 0.0 {
+        return live.cap;
+    }
+    if st.load_cap.as_ref().is_none_or(|l| l.target() != live.load_cap) {
+        st.load_cap = Some(LoadCap::new(live.load_cap));
+    }
+    let busy = reader.busy();
+    let ceiling = if live.cap > 0 { live.cap } else { *haqengine_core::frame_cap::CAP_RANGE.end() };
+    let fps = st.rate.fps();
+    let load = st.load_cap.as_mut().and_then(|l| l.decide(now, busy, fps, ceiling));
+    if load != st.load_cap_shown {
+        st.load_cap_shown = load;
+        let gpu = busy.map_or("no reading".to_string(), |b| format!("gpu {b:.0}%"));
+        match load {
+            Some(fps) => LOG.log(&format!("swapchain {id}: load cap {fps} fps ({gpu})")),
+            None => LOG.log(&format!("swapchain {id}: load cap released ({gpu})")),
+        }
+    }
+    combined_cap(live.cap, load)
 }
 
 /// Holds this real frame until the engine cap's deadline (`cap_fps` 0 is no cap) and returns when

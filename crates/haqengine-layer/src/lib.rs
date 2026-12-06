@@ -7,6 +7,7 @@ pub mod device;
 pub mod extensions;
 pub mod features;
 pub mod framegen;
+pub mod gpu_busy;
 pub mod guard;
 pub mod instance;
 pub mod loader_abi;

@@ -84,12 +84,20 @@ pub static LIVE: LazyLock<Mutex<LiveState>> = LazyLock::new(|| {
             cadence: SETTINGS.cadence,
             refresh: SETTINGS.refresh,
             cap: SETTINGS.cap,
+            load_cap: SETTINGS.load_cap,
         },
         generation: 0,
         watch: config_path(env).map(|p| ConfigWatch::new(p, Instant::now())),
-        env_set: ["HAQENGINE_MODE", "HAQENGINE_MULTIPLIER", "HAQENGINE_CADENCE", "HAQENGINE_REFRESH", "HAQENGINE_CAP"]
-            .iter()
-            .any(|k| env(k).is_some()),
+        env_set: [
+            "HAQENGINE_MODE",
+            "HAQENGINE_MULTIPLIER",
+            "HAQENGINE_CADENCE",
+            "HAQENGINE_REFRESH",
+            "HAQENGINE_CAP",
+            "HAQENGINE_LOAD_CAP",
+        ]
+        .iter()
+        .any(|k| env(k).is_some()),
         env_noted: false,
     })
 });
@@ -112,16 +120,17 @@ pub fn poll_config(now: Instant) {
         st.live = live;
         st.generation += 1;
         LOG.log(&format!(
-            "config reloaded: mode {:?} multiplier {} cadence {:?} refresh {} cap {}",
+            "config reloaded: mode {:?} multiplier {} cadence {:?} refresh {} cap {} load_cap {}",
             live.mode,
             live.multiplier,
             live.cadence,
             live.refresh.map_or("measured".to_string(), |hz| format!("{hz} Hz")),
-            live.cap
+            live.cap,
+            live.load_cap
         ));
         if st.env_set && !st.env_noted {
             st.env_noted = true;
-            LOG.log("note: conf.toml edits now override HAQENGINE_MODE/MULTIPLIER/CADENCE/REFRESH/CAP from the launch options");
+            LOG.log("note: conf.toml edits now override HAQENGINE_MODE/MULTIPLIER/CADENCE/REFRESH/CAP/LOAD_CAP from the launch options");
         }
     }
 }
