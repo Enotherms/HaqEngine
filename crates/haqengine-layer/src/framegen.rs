@@ -9,9 +9,10 @@ use crate::queue::{queue_can_transfer, QUEUES};
 use crate::state::{DeviceData, LOG};
 use ash::vk;
 use ash::vk::Handle;
+use haqengine_core::cadence::{Change, Ladder};
 use haqengine_core::frame_change::{is_cut, ChangeCounts, StillBuckets, StillDetector};
 use haqengine_core::pacing::pace_target;
-use haqengine_core::{should_log, FrameStats, Mode, PackedFormat, MAX_GENERATED};
+use haqengine_core::{should_log, Cadence, FrameStats, Mode, PackedFormat, MAX_GENERATED};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
@@ -118,6 +119,13 @@ pub struct GenState {
     /// The last present id handed out, and the newest one queued for the screen.
     pub next_present_id: u64,
     pub last_present_id: u64,
+    /// The multiplier the config asks for, within what the swapchain was created for: the most the
+    /// automatic cadence may use.
+    pub configured_multiplier: u32,
+    /// Chooses the multiplier while the cadence is automatic.
+    pub ladder: Option<Ladder>,
+    /// The "no refresh known" line was logged.
+    pub cadence_off_logged: bool,
 }
 
 /// Which engine recorded a present.
@@ -192,6 +200,9 @@ impl FrameGen {
                 watch_off: false,
                 next_present_id: 0,
                 last_present_id: 0,
+                configured_multiplier: multiplier,
+                ladder: None,
+                cadence_off_logged: false,
             }),
         }
     }
@@ -385,7 +396,34 @@ impl FrameGen {
             st.mode = mode;
         }
         st.live_multiplier = m;
+        st.configured_multiplier = m;
+        st.ladder = None;
         LOG.log(&format!("swapchain {id}: now {:?} {}x", st.mode, shown_multiplier(st.mode, m)));
+    }
+
+    /// Feeds one real frame to the automatic cadence and applies a multiplier change it makes.
+    /// Battery only: Quality and copy mode make one generated frame at any multiplier.
+    fn cadence_step(&self, st: &mut GenState, id: u64, start: Instant, live: haqengine_core::config::Live) {
+        if live.cadence != Cadence::Auto || st.configured_multiplier < 2 || st.mode != Mode::Battery {
+            st.ladder = None;
+            return;
+        }
+        let measured = st.watch.as_ref().and_then(|w| w.refresh_hz());
+        let Some(hz) = cadence_refresh(live.refresh, measured) else {
+            if st.watch_off && !st.cadence_off_logged {
+                st.cadence_off_logged = true;
+                LOG.log(&format!("swapchain {id}: cadence fixed (no display refresh known; set refresh in conf.toml to choose it)"));
+            }
+            return;
+        };
+        let Some(last) = st.stats.last_present else { return };
+        let work = start.saturating_duration_since(last);
+        let (max, current) = (st.configured_multiplier, st.live_multiplier);
+        let ladder = st.ladder.get_or_insert_with(|| Ladder::new(max, current));
+        if let Some(c) = ladder.frame(start, work, hz) {
+            st.live_multiplier = effective_multiplier(c.to, self.multiplier);
+            LOG.log(&format!("swapchain {id}: {}", cadence_line(&c, hz)));
+        }
     }
 
     /// Whether this present's frames are tagged and watched (and paced, unless `HAQENGINE_PACING`
@@ -462,6 +500,7 @@ impl FrameGen {
         if generation != st.seen_generation {
             self.apply_live(&mut st, id, device, generation, live);
         }
+        self.cadence_step(&mut st, id, start, live);
         if st.live_multiplier < 2 {
             return pass(&mut st, false);
         }
@@ -1150,6 +1189,24 @@ pub fn change_suffix(cuts: u64, still: u64, buckets: &StillBuckets) -> String {
     format!(", cuts {cuts}, still {still}, {buckets}")
 }
 
+/// The refresh the automatic cadence works with: the configured one, else the measured one.
+pub fn cadence_refresh(configured: Option<u32>, measured: Option<u32>) -> Option<u32> {
+    configured.or(measured)
+}
+
+/// The log text for a cadence change.
+pub fn cadence_line(c: &Change, hz: u32) -> String {
+    format!(
+        "cadence {}x -> {}x (real {:.1} fps; {}x needs {:.1} fps at {hz} Hz{})",
+        c.from,
+        c.to,
+        c.real_fps,
+        c.to,
+        c.need_fps,
+        if c.trial { ", trial" } else { "" }
+    )
+}
+
 /// Frames per real frame a swapchain created for `created` runs when the live setting is `live`.
 pub fn effective_multiplier(live: u32, created: u32) -> u32 {
     live.min(created)
@@ -1249,6 +1306,21 @@ pub fn present_shape_ok(pi: &vk::PresentInfoKHR) -> bool {
 mod tests {
     use super::*;
     use vk::Result as R;
+
+    #[test]
+    fn cadence_refresh_prefers_the_configured_rate() {
+        assert_eq!(cadence_refresh(Some(60), Some(90)), Some(60));
+        assert_eq!(cadence_refresh(None, Some(90)), Some(90));
+        assert_eq!(cadence_refresh(None, None), None);
+    }
+
+    #[test]
+    fn cadence_line_reads_well() {
+        let c = Change { from: 2, to: 3, real_fps: 26.44, need_fps: 20.0, trial: false };
+        assert_eq!(cadence_line(&c, 60), "cadence 2x -> 3x (real 26.4 fps; 3x needs 20.0 fps at 60 Hz)");
+        let t = Change { from: 3, to: 2, real_fps: 20.0, need_fps: 30.0, trial: true };
+        assert!(cadence_line(&t, 60).ends_with(", trial)"));
+    }
 
     #[test]
     fn game_present_ids_are_found_in_the_chain() {

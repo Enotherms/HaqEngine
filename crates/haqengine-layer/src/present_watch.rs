@@ -3,6 +3,7 @@
 
 use ash::vk;
 use haqengine_core::pacing::ShownQueue;
+use haqengine_core::refresh::RefreshMeter;
 use haqengine_core::{FrameStats, Summary};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -22,6 +23,7 @@ struct Watched {
     stop: bool,
     failed: Option<vk::Result>,
     shown_us: FrameStats,
+    refresh: RefreshMeter,
 }
 
 struct Shared {
@@ -51,6 +53,7 @@ impl PresentWatch {
                 stop: false,
                 failed: None,
                 shown_us: FrameStats::new(),
+                refresh: RefreshMeter::default(),
             }),
             queued: Condvar::new(),
             shown: Condvar::new(),
@@ -77,6 +80,11 @@ impl PresentWatch {
             w = self.shared.shown.wait_timeout(w, left).unwrap_or_else(|e| e.into_inner()).0;
         }
         began.elapsed()
+    }
+
+    /// The display refresh in whole hertz, measured from presents reaching the screen.
+    pub fn refresh_hz(&self) -> Option<u32> {
+        self.shared.lock().refresh.hz()
     }
 
     /// Why watching stopped, if it did.
@@ -122,8 +130,10 @@ fn watch(shared: &Shared, device: vk::Device, swapchain: vk::SwapchainKHR, wait:
             let mut w = shared.lock();
             match r {
                 vk::Result::SUCCESS | vk::Result::SUBOPTIMAL_KHR => {
-                    let Watched { queue, shown_us, .. } = &mut *w;
-                    queue.shown(id, Instant::now(), |us| shown_us.push(us));
+                    let now = Instant::now();
+                    let Watched { queue, shown_us, refresh, .. } = &mut *w;
+                    queue.shown(id, now, |us| shown_us.push(us));
+                    refresh.shown(id, now);
                     w.shown_id = w.shown_id.max(id);
                 }
                 vk::Result::TIMEOUT | vk::Result::ERROR_DEVICE_LOST if w.stop => return,
@@ -183,6 +193,23 @@ mod tests {
         assert_eq!(w.take_shown().map(|s| s.count), Some(1));
         assert!(w.take_shown().is_none());
         assert!(w.failed().is_none());
+    }
+
+    unsafe extern "system" fn shows_every_16_7_ms(_: vk::Device, _: vk::SwapchainKHR, _: u64, _: u64) -> vk::Result {
+        std::thread::sleep(Duration::from_micros(16_667));
+        vk::Result::SUCCESS
+    }
+
+    #[test]
+    fn shown_presents_report_refresh() {
+        let w = start(shows_every_16_7_ms);
+        assert_eq!(w.refresh_hz(), None);
+        for id in 1..=40 {
+            w.queued(id, None);
+        }
+        w.wait_shown(40, Duration::from_secs(5));
+        let hz = w.refresh_hz().expect("enough presents shown");
+        assert!((30..=61).contains(&hz), "{hz} Hz (sleeps only run late)");
     }
 
     static FLAKY_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
