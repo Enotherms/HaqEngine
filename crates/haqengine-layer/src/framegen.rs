@@ -408,18 +408,25 @@ impl FrameGen {
             st.ladder = None;
             return;
         }
+        if st.ladder.is_none() {
+            let ladder = Ladder::new(st.configured_multiplier, CADENCE_START);
+            st.live_multiplier = effective_multiplier(ladder.multiplier(), self.multiplier);
+            st.ladder = Some(ladder);
+        }
         let measured = st.watch.as_ref().and_then(|w| w.refresh_hz());
         let Some(hz) = cadence_refresh(live.refresh, measured) else {
-            if st.watch_off && !st.cadence_off_logged {
+            if cadence_unavailable(st.watch_off, st.stats.real) && !st.cadence_off_logged {
                 st.cadence_off_logged = true;
-                LOG.log(&format!("swapchain {id}: cadence fixed (no display refresh known; set refresh in conf.toml to choose it)"));
+                LOG.log(&format!(
+                    "swapchain {id}: cadence stays at {}x (no display refresh known; set refresh in conf.toml to choose it)",
+                    st.live_multiplier
+                ));
             }
             return;
         };
         let Some(last) = st.stats.last_present else { return };
         let work = start.saturating_duration_since(last);
-        let (max, current) = (st.configured_multiplier, st.live_multiplier);
-        let ladder = st.ladder.get_or_insert_with(|| Ladder::new(max, current));
+        let Some(ladder) = st.ladder.as_mut() else { return };
         if let Some(c) = ladder.frame(start, work, hz) {
             st.live_multiplier = effective_multiplier(c.to, self.multiplier);
             LOG.log(&format!("swapchain {id}: {}", cadence_line(&c, hz)));
@@ -1189,6 +1196,20 @@ pub fn change_suffix(cuts: u64, still: u64, buckets: &StillBuckets) -> String {
     format!(", cuts {cuts}, still {still}, {buckets}")
 }
 
+/// The multiplier the automatic cadence starts at: the lowest, so real frames come first and a
+/// higher one is used only when the game cannot hold this one.
+pub const CADENCE_START: u32 = 2;
+
+/// Real frames after which a still-unknown refresh is reported as unavailable.
+pub const REFRESH_WAIT_FRAMES: u64 = 300;
+
+/// Whether the automatic cadence has to give up on measuring the refresh: presents are not watched
+/// for this swapchain, or nothing was measured after [`REFRESH_WAIT_FRAMES`] real frames (the
+/// device has no present waits).
+pub fn cadence_unavailable(watch_off: bool, real_frames: u64) -> bool {
+    watch_off || real_frames >= REFRESH_WAIT_FRAMES
+}
+
 /// The refresh the automatic cadence works with: the configured one, else the measured one.
 pub fn cadence_refresh(configured: Option<u32>, measured: Option<u32>) -> Option<u32> {
     configured.or(measured)
@@ -1312,6 +1333,14 @@ mod tests {
         assert_eq!(cadence_refresh(Some(60), Some(90)), Some(60));
         assert_eq!(cadence_refresh(None, Some(90)), Some(90));
         assert_eq!(cadence_refresh(None, None), None);
+    }
+
+    #[test]
+    fn cadence_gives_up_on_refresh_without_a_watch_or_after_a_wait() {
+        assert!(cadence_unavailable(true, 0));
+        assert!(!cadence_unavailable(false, REFRESH_WAIT_FRAMES - 1));
+        assert!(cadence_unavailable(false, REFRESH_WAIT_FRAMES));
+        assert_eq!(Ladder::new(4, CADENCE_START).multiplier(), 2);
     }
 
     #[test]
