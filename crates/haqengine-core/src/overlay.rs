@@ -106,11 +106,7 @@ pub fn render_panel(text: &str, scale: u32) -> Panel {
 /// A 0xAARRGGBB pixel as the four bytes a BGRA8 (`bgra` true) or RGBA8 image stores.
 pub fn pixel_bytes(argb: u32, bgra: bool) -> [u8; 4] {
     let [b, g, r, a] = argb.to_le_bytes();
-    if bgra {
-        [b, g, r, a]
-    } else {
-        [r, g, b, a]
-    }
+    if bgra { [b, g, r, a] } else { [r, g, b, a] }
 }
 
 /// The panel's status line.
@@ -122,11 +118,7 @@ pub fn overlay_text(real_fps: f32, multiplier: u32, gpu_ms: Option<f32>) -> Stri
 
 /// The panel scale for an image `height` pixels tall: 2 up to 1080 lines, then 3.
 pub fn overlay_scale(height: u32) -> u32 {
-    if height > 1080 {
-        3
-    } else {
-        2
-    }
+    if height > 1080 { 3 } else { 2 }
 }
 
 #[cfg(test)]

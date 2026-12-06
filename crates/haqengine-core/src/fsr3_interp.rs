@@ -325,7 +325,7 @@ mod tests {
     }
 
     fn luma8(img: &crate::Image<crate::Rgba8>) -> crate::Image<u8> {
-        use crate::packed::{to_packed, PackedFormat};
+        use crate::packed::{PackedFormat, to_packed};
         crate::fsr3_flow::luma_half_reference(PackedFormat::Rgba8, &to_packed(PackedFormat::Rgba8, img))
     }
 
@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn fi_blend_packed_matches_rgba_path() {
-        use crate::packed::{to_packed, unpack, PackedFormat};
+        use crate::packed::{PackedFormat, to_packed, unpack};
         let bar = crate::checker(16, 16, 2);
         let mut prev = crate::noise(64, 48, 11);
         let mut cur = crate::shift(&prev, 8, -4);

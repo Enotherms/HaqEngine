@@ -24,8 +24,8 @@ pub mod swapchain;
 
 use ash::vk;
 use loader_abi::NegotiateLayerInterface;
-use state::{dispatch_key, DEVICES, INSTANCES};
-use std::ffi::{c_char, CStr};
+use state::{DEVICES, INSTANCES, dispatch_key};
+use std::ffi::{CStr, c_char};
 
 /// Layer interface version HaqEngine implements.
 const LAYER_INTERFACE_VERSION: u32 = 2;

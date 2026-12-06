@@ -1,8 +1,8 @@
 //! Global per-instance and per-device state, and the log.
 
 use ash::vk;
-use haqengine_core::config::{apply_reload, config_path, parse_config, resolve, ConfigWatch, FileConfig, Live};
-use haqengine_core::{process_name, HandleMap, Logger, Mode, Settings, LOG_CAP_BYTES, MAX_MULTIPLIER};
+use haqengine_core::config::{ConfigWatch, FileConfig, Live, apply_reload, config_path, parse_config, resolve};
+use haqengine_core::{HandleMap, LOG_CAP_BYTES, Logger, MAX_MULTIPLIER, Mode, Settings, process_name};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
 
@@ -218,7 +218,7 @@ pub fn device_can_transfer(device: &DeviceData) -> bool {
 pub mod test_support {
     use super::*;
     use ash::vk::Handle;
-    use std::ffi::{c_char, c_void, CStr};
+    use std::ffi::{CStr, c_char, c_void};
 
     pub unsafe extern "system" fn gdpa_nothing(_: vk::Device, _: *const c_char) -> vk::PFN_vkVoidFunction {
         None

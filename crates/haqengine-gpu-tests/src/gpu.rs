@@ -3,7 +3,7 @@
 use ash::vk;
 use haqengine_core::{Image, Rgba8};
 use haqengine_shaders::{BindingKind, Fsr3Pass, Shader};
-use std::ffi::{c_void, CStr};
+use std::ffi::{CStr, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000;
@@ -806,7 +806,7 @@ impl Gpu {
                 let bound = binds.iter().find(|(n, _)| n == b).map(|(_, x)| *x);
                 let view = match (k, bound) {
                     (BindingKind::Sampler, _) => {
-                        return Some((*b, kind_of(*k), [vk::DescriptorImageInfo::default().sampler(self.sampler)]))
+                        return Some((*b, kind_of(*k), [vk::DescriptorImageInfo::default().sampler(self.sampler)]));
                     }
                     (_, Some(Bind::Image(img))) => img.view,
                     _ => return None,

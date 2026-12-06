@@ -1,7 +1,7 @@
 //! Remembers which queue family each queue belongs to, so presents know what their queue can do.
 
 use crate::guard::guard;
-use crate::state::{dispatch_key, DEVICES};
+use crate::state::{DEVICES, dispatch_key};
 use ash::vk;
 use ash::vk::Handle;
 use haqengine_core::HandleMap;

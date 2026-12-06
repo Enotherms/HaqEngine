@@ -1,14 +1,14 @@
 //! Quality mode in the layer: FSR 3 optical flow at half resolution and HaqEngine's packed blend,
 //! with every image in one allocation and the per-frame constants in a ring of slot regions.
 
-use crate::pipelines::{descriptor_type, FsrPass, QualityPipelines};
+use crate::pipelines::{FsrPass, QualityPipelines, descriptor_type};
 use crate::state::DeviceData;
 use ash::vk;
-use haqengine_core::fsr3_flow::{
-    half_size, of_schedule, of_sizes, set_frame_index, OfDispatch, OfInput, OfRes, OF_LEVELS, SCD_HISTOGRAM_WIDTH,
-};
-use haqengine_core::quality::{arena_layout, quality_step, ConstantRing, QualityStep};
 use haqengine_core::PackedFormat;
+use haqengine_core::fsr3_flow::{
+    OF_LEVELS, OfDispatch, OfInput, OfRes, SCD_HISTOGRAM_WIDTH, half_size, of_schedule, of_sizes, set_frame_index,
+};
+use haqengine_core::quality::{ConstantRing, QualityStep, arena_layout, quality_step};
 use haqengine_shaders::BindingKind;
 
 /// Constant blocks per frame slot: one per flow dispatch, then the luminance pyramid's SPD block.

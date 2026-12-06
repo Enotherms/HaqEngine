@@ -3,7 +3,7 @@
 use crate::frame_cap::CAP_RANGE;
 use crate::load_cap::LOAD_TARGET_RANGE;
 use crate::pacing::MAX_MULTIPLIER;
-use crate::settings::{parse_cadence, Cadence, Mode, REFRESH_RANGE};
+use crate::settings::{Cadence, Mode, REFRESH_RANGE, parse_cadence};
 
 /// Settings one section of the file gives; unset keys fall through to the next level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -138,12 +138,12 @@ pub fn parse_config(text: &str) -> Result<(FileConfig, Vec<String>), String> {
             ("overlay", _) => return Err(format!("line {n}: bad overlay, expected 0 or 1")),
             ("load_cap", _) => return Err(format!("line {n}: bad load_cap, expected 0 (off) or a GPU busy percent 50..98")),
             ("cadence" | "refresh", _) => {
-                return Err(format!("line {n}: bad {key}, expected cadence = \"fixed\" | \"auto\" or refresh = 20..240"))
+                return Err(format!("line {n}: bad {key}, expected cadence = \"fixed\" | \"auto\" or refresh = 20..240"));
             }
             ("mode" | "multiplier", _) => {
                 return Err(format!(
                     "line {n}: bad {key}, expected mode = \"battery\" | \"copy\" | \"quality\" or multiplier = 1..{MAX_MULTIPLIER}"
-                ))
+                ));
             }
             _ => notes.push(format!("config line {n}: unknown key {key:?} ignored")),
         }
@@ -186,7 +186,7 @@ pub fn apply_reload(current: Live, reloaded: Result<Profile, String>, cap: u32) 
     let profile = match reloaded {
         Ok(p) => p,
         Err(e) => {
-            return (current, Some(format!("config not applied ({e}); keeping mode {:?} multiplier {}", current.mode, current.multiplier)))
+            return (current, Some(format!("config not applied ({e}); keeping mode {:?} multiplier {}", current.mode, current.multiplier)));
         }
     };
     let wanted = profile.multiplier.unwrap_or(1);

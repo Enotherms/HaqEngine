@@ -6,7 +6,7 @@ use crate::fsr3::Fsr3Flow;
 use crate::gpu::{Bind, Gpu, StorageImage};
 use ash::vk;
 use haqengine_core::fsr3_flow::OfRes;
-use haqengine_core::fsr3_interp::{fi_schedule, fi_sizes, set_fi_frame, FiDispatch, FiParams, FiRes, FiSizes};
+use haqengine_core::fsr3_interp::{FiDispatch, FiParams, FiRes, FiSizes, fi_schedule, fi_sizes, set_fi_frame};
 use haqengine_core::packed::{self, PackedFormat};
 use haqengine_core::{Image, Rgba8};
 use haqengine_shaders::{BindingKind, FI_PASSES};

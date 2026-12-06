@@ -3,11 +3,11 @@
 
 use crate::gpu::{Bind, Gpu, StorageImage};
 use ash::vk;
+use haqengine_core::Image;
 use haqengine_core::fsr3_flow::{
-    ffx_to_haq, half_size, of_schedule, of_sizes, set_frame_index, OfDispatch, OfInput, OfRes, OF_LEVELS, PASS_SEARCH, SCD_HISTOGRAM_WIDTH,
+    OF_LEVELS, OfDispatch, OfInput, OfRes, PASS_SEARCH, SCD_HISTOGRAM_WIDTH, ffx_to_haq, half_size, of_schedule, of_sizes, set_frame_index,
 };
 use haqengine_core::packed::PackedFormat;
-use haqengine_core::Image;
 use haqengine_shaders::{BindingKind, OF_PASSES};
 
 /// The scene-change words FSR 3 writes: value (as `f32` bits), history bits, completed groups.

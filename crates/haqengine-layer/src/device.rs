@@ -2,9 +2,9 @@
 
 use crate::guard::guard;
 use crate::loader_abi::{find_device_link, find_device_loader_data};
-use crate::state::{dispatch_key, DeviceData, InstanceData, DEVICES, INSTANCES, LOG};
+use crate::state::{DEVICES, DeviceData, INSTANCES, InstanceData, LOG, dispatch_key};
 use ash::vk;
-use haqengine_core::quality::{quality_gate, QualityCaps};
+use haqengine_core::quality::{QualityCaps, quality_gate};
 use std::ffi::CStr;
 use std::sync::Arc;
 

@@ -2,7 +2,7 @@
 //! game's structs: changed structs are copies, owned by a `FeaturePatch` for the call's duration.
 
 use ash::vk;
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 
 /// What the physical device can turn on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,11 +377,13 @@ mod tests {
             let v13c: *const vk::PhysicalDeviceVulkan13Features =
                 find(patch.info.p_next, vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES).unwrap();
             assert_eq!((*v13c).robust_image_access, vk::TRUE);
-            assert!(find::<vk::PhysicalDeviceImageRobustnessFeatures>(
-                patch.info.p_next,
-                vk::StructureType::PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES
-            )
-            .is_none());
+            assert!(
+                find::<vk::PhysicalDeviceImageRobustnessFeatures>(
+                    patch.info.p_next,
+                    vk::StructureType::PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES
+                )
+                .is_none()
+            );
             assert!(patch.info.p_enabled_features.is_null());
             assert!(ext_names(&patch.info).is_empty());
         }
@@ -487,8 +489,10 @@ mod tests {
             assert_eq!(present_features(&patch.info), (true, true));
             let names = ext_names(&patch.info);
             assert_eq!(names, ["VK_KHR_swapchain", "VK_KHR_present_id", "VK_KHR_present_wait"]);
-            assert!(find::<vk::PhysicalDeviceVulkan13Features>(patch.info.p_next, vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
-                .is_some());
+            assert!(
+                find::<vk::PhysicalDeviceVulkan13Features>(patch.info.p_next, vk::StructureType::PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
+                    .is_some()
+            );
             assert_eq!(present_wait_state(&patch.info), PresentWaitState::Enabled);
             assert_eq!(present_features(&ci), (false, false));
             assert_eq!(ci.enabled_extension_count, 1);

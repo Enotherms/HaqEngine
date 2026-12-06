@@ -1,11 +1,11 @@
 //! Copies the status panel onto presented images: one small host-visible buffer per frame slot,
 //! filled on the CPU after the slot's fence signals, then copied onto each image of the present.
 
-use crate::framegen::{shown_multiplier, GenState};
+use crate::framegen::{GenState, shown_multiplier};
 use crate::state::{DeviceData, LOG};
 use ash::vk;
-use haqengine_core::overlay::{panel_size, pixel_bytes, Panel, MAX_CHARS};
 use haqengine_core::PackedFormat;
+use haqengine_core::overlay::{MAX_CHARS, Panel, panel_size, pixel_bytes};
 use std::time::Instant;
 
 /// How often the overlay's panel is rendered again.

@@ -226,11 +226,7 @@ fn measure_note(measure: bool, multiplier: u32) -> Option<String> {
 /// Turns the contents of `/proc/self/comm` into a process name.
 pub fn process_name(comm: &str) -> String {
     let name = comm.trim();
-    if name.is_empty() {
-        "unknown".to_string()
-    } else {
-        name.to_string()
-    }
+    if name.is_empty() { "unknown".to_string() } else { name.to_string() }
 }
 
 #[cfg(test)]

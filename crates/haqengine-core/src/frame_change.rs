@@ -36,11 +36,7 @@ pub fn cut_threshold_pixels(pixels: u32) -> u32 {
 
 /// The share of pixels that did not change at all (0 for an empty frame).
 pub fn still_fraction(c: &ChangeCounts) -> f32 {
-    if c.pixels == 0 {
-        0.0
-    } else {
-        c.still as f32 / c.pixels as f32
-    }
+    if c.pixels == 0 { 0.0 } else { c.still as f32 / c.pixels as f32 }
 }
 
 /// At least `STILL_FRACTION` of the pixels did not change at all.

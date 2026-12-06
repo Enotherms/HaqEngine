@@ -1,11 +1,11 @@
 //! Per-frame limits on real frames: the automatic multiplier, the engine cap and the load cap.
 
-use crate::framegen::{effective_multiplier, GenState};
+use crate::framegen::{GenState, effective_multiplier};
 use crate::state::LOG;
 use haqengine_core::cadence::{Change, Ladder};
 use haqengine_core::config::Live;
 use haqengine_core::frame_cap::FrameCap;
-use haqengine_core::load_cap::{combined_cap, LoadCap};
+use haqengine_core::load_cap::{LoadCap, combined_cap};
 use haqengine_core::{Cadence, Mode};
 use std::time::Instant;
 

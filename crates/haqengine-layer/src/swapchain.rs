@@ -1,11 +1,11 @@
 //! Swapchain and present pass-through. M0 only counts presents and forwards everything unchanged.
 
-use crate::chain::{present_ext_size, swapchain_ext_size, ChainCopy, PrefixCopy};
+use crate::chain::{ChainCopy, PrefixCopy, present_ext_size, swapchain_ext_size};
 use crate::framegen::FrameGen;
 use crate::guard::guard;
 use crate::pipelines::packed_format;
 use crate::plan::plan_swapchain_with;
-use crate::state::{device_can_transfer, dispatch_key, multiplier, DeviceData, DEVICES, LOG};
+use crate::state::{DEVICES, DeviceData, LOG, device_can_transfer, dispatch_key, multiplier};
 use ash::vk;
 use ash::vk::Handle;
 use haqengine_core::HandleMap;
@@ -549,7 +549,7 @@ mod tests {
 
     #[test]
     fn create_swapchain_applies_plan() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let load = |name: &CStr| -> *const c_void {
             match name.to_bytes() {
                 b"vkCreateSwapchainKHR" => capture_create as *const c_void,
@@ -558,11 +558,7 @@ mod tests {
             }
         };
         let instance_load = |name: &CStr| -> *const c_void {
-            if name == c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" {
-                all_caps as *const c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" { all_caps as *const c_void } else { std::ptr::null() }
         };
         let families = vec![vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::GRAPHICS, ..Default::default() }];
         let (device, _) =
@@ -602,11 +598,7 @@ mod tests {
     /// dispatch key is not in `DEVICES`.
     fn fake_device_and_stray_queue() -> (Arc<DeviceData>, vk::Queue) {
         let load = |name: &std::ffi::CStr| {
-            if name == c"vkQueuePresentKHR" {
-                fake_present as *const std::ffi::c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkQueuePresentKHR" { fake_present as *const std::ffi::c_void } else { std::ptr::null() }
         };
         let (handle, data) = crate::state::test_support::fake_device(load, vec![]);
         DEVICES.remove(dispatch_key(handle));
@@ -630,7 +622,7 @@ mod tests {
 
     #[test]
     fn create_swapchain_rewrites_present_modes() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let load = |name: &CStr| -> *const c_void {
             match name.to_bytes() {
                 b"vkCreateSwapchainKHR" => capture_create_modes as *const c_void,
@@ -639,11 +631,7 @@ mod tests {
             }
         };
         let instance_load = |name: &CStr| -> *const c_void {
-            if name == c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" {
-                all_caps as *const c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" { all_caps as *const c_void } else { std::ptr::null() }
         };
         let families = vec![vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::GRAPHICS, ..Default::default() }];
         let (device, _) =
@@ -700,13 +688,9 @@ mod tests {
 
     /// Presents `[IMMEDIATE]` per-present mode info on a swapchain registered with `fifo_only_modes`.
     fn present_with_mode_info(handle: u64, fifo_only_modes: bool) -> Vec<vk::PresentModeKHR> {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let load = |name: &CStr| -> *const c_void {
-            if name == c"vkQueuePresentKHR" {
-                capture_present_modes as *const c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkQueuePresentKHR" { capture_present_modes as *const c_void } else { std::ptr::null() }
         };
         let (device, data) = crate::state::test_support::fake_device(load, vec![]);
         SWAPCHAINS.created(handle, SwapchainInfo { device: Some(data), fifo_only_modes, ..info(handle) });
@@ -737,20 +721,15 @@ mod tests {
 
     #[test]
     fn config_edits_reach_swapchains_that_do_not_generate() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let _serial = MULTIPLIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("haqengine-idle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("conf.toml");
         std::fs::write(&path, "[default]\nmultiplier = 1\n").expect("write");
         let before = crate::state::test_support::watch_config(Some(path.clone()));
-        let load = |name: &CStr| -> *const c_void {
-            if name == c"vkQueuePresentKHR" {
-                ok_present as *const c_void
-            } else {
-                std::ptr::null()
-            }
-        };
+        let load =
+            |name: &CStr| -> *const c_void { if name == c"vkQueuePresentKHR" { ok_present as *const c_void } else { std::ptr::null() } };
         let (device, data) = crate::state::test_support::fake_device(load, vec![]);
         let h = 0x5c_b001u64;
         SWAPCHAINS.created(h, SwapchainInfo { device: Some(data), ..info(h) });
@@ -789,17 +768,12 @@ mod tests {
 
     #[test]
     fn measure_mode_passes_through() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let _serial = MULTIPLIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::state::set_test_measure(Some(true));
         assert_eq!(multiplier(), 1, "measuring never generates");
-        let load = |name: &CStr| -> *const c_void {
-            if name == c"vkQueuePresentKHR" {
-                ok_present as *const c_void
-            } else {
-                std::ptr::null()
-            }
-        };
+        let load =
+            |name: &CStr| -> *const c_void { if name == c"vkQueuePresentKHR" { ok_present as *const c_void } else { std::ptr::null() } };
         let (device, data) = crate::state::test_support::fake_device(load, vec![]);
         let h = 0x5c_c001u64;
         SWAPCHAINS.created(
@@ -877,13 +851,9 @@ mod tests {
 
     #[test]
     fn present_mode_info_rewrites_only_fifo_only_swapchains() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let load = |name: &CStr| -> *const c_void {
-            if name == c"vkQueuePresentKHR" {
-                capture_present_modes as *const c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkQueuePresentKHR" { capture_present_modes as *const c_void } else { std::ptr::null() }
         };
         let (device, data) = crate::state::test_support::fake_device(load, vec![]);
         let (a, b) = (0x5c_7001u64, 0x5c_7002u64);

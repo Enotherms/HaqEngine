@@ -215,11 +215,7 @@ mod tests {
     static FLAKY_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
     unsafe extern "system" fn lost_three_times(_: vk::Device, _: vk::SwapchainKHR, _: u64, _: u64) -> vk::Result {
-        if FLAKY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
-            vk::Result::ERROR_DEVICE_LOST
-        } else {
-            vk::Result::SUCCESS
-        }
+        if FLAKY_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 { vk::Result::ERROR_DEVICE_LOST } else { vk::Result::SUCCESS }
     }
 
     unsafe extern "system" fn always_lost(_: vk::Device, _: vk::SwapchainKHR, _: u64, _: u64) -> vk::Result {
