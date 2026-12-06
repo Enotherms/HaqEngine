@@ -16,6 +16,8 @@ pub struct Profile {
     pub cap: Option<u32>,
     /// GPU busy percent the load cap aims for; 0 turns it off.
     pub load_cap: Option<u32>,
+    /// Whether the status overlay is drawn.
+    pub overlay: Option<bool>,
 }
 
 impl Profile {
@@ -27,6 +29,7 @@ impl Profile {
             refresh: self.refresh.or(base.refresh),
             cap: self.cap.or(base.cap),
             load_cap: self.load_cap.or(base.load_cap),
+            overlay: self.overlay.or(base.overlay),
         }
     }
 }
@@ -76,7 +79,8 @@ fn parse_value(raw: &str) -> Option<Value> {
 
 /// Parses the supported subset of TOML: `[default]` and `[game."name"]` sections holding
 /// `mode = "battery" | "copy" | "quality"`, `multiplier = 1..=4`, `cadence = "fixed" | "auto"`,
-/// `refresh = 20..=240`, `cap = 0 | 10..=240` and `load_cap = 0 | 50..=98`, with `#` comments. Unknown
+/// `refresh = 20..=240`, `cap = 0 | 10..=240`, `load_cap = 0 | 50..=98` and
+/// `overlay = 0 | 1`, with `#` comments. Unknown
 /// sections and keys are skipped with a note; a malformed line or a bad mode or multiplier is an
 /// error naming its line number, so a half-finished edit never replaces good settings.
 pub fn parse_config(text: &str) -> Result<(FileConfig, Vec<String>), String> {
@@ -130,6 +134,8 @@ pub fn parse_config(text: &str) -> Result<(FileConfig, Vec<String>), String> {
             ("load_cap", Value::Number(b)) if b == 0 || u32::try_from(b).is_ok_and(|b| LOAD_TARGET_RANGE.contains(&b)) => {
                 profile.load_cap = Some(b as u32)
             }
+            ("overlay", Value::Number(v @ (0 | 1))) => profile.overlay = Some(v == 1),
+            ("overlay", _) => return Err(format!("line {n}: bad overlay, expected 0 or 1")),
             ("load_cap", _) => return Err(format!("line {n}: bad load_cap, expected 0 (off) or a GPU busy percent 50..98")),
             ("cadence" | "refresh", _) => {
                 return Err(format!("line {n}: bad {key}, expected cadence = \"fixed\" | \"auto\" or refresh = 20..240"))
@@ -168,6 +174,8 @@ pub struct Live {
     pub cap: u32,
     /// GPU busy percent the load cap aims for; 0 is off.
     pub load_cap: u32,
+    /// Whether the status overlay is drawn.
+    pub overlay: bool,
 }
 
 /// Applies a re-read file to the running settings. A file that failed to parse keeps `current`; a
@@ -193,6 +201,7 @@ pub fn apply_reload(current: Live, reloaded: Result<Profile, String>, cap: u32) 
             refresh: profile.refresh,
             cap: profile.cap.unwrap_or(0),
             load_cap: profile.load_cap.unwrap_or(0),
+            overlay: profile.overlay.unwrap_or(false),
         },
         note,
     )
@@ -360,7 +369,8 @@ mode = "quality"
 
     #[test]
     fn bad_config_keeps_previous() {
-        let current = Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0 };
+        let current =
+            Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0, overlay: false };
         let (live, note) = apply_reload(current, Err("line 2: missing =".into()), 3);
         assert_eq!(live, current);
         assert!(note.unwrap().contains("line 2"));
@@ -368,19 +378,24 @@ mode = "quality"
 
     #[test]
     fn reload_applies_profile_and_falls_back_to_built_in() {
-        let current = Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0 };
+        let current =
+            Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0, overlay: false };
         let (live, note) = apply_reload(current, Ok(Profile { mode: Some(Mode::Copy), multiplier: Some(2), ..Profile::default() }), 3);
         assert_eq!(
             (live, note),
-            (Live { mode: Mode::Copy, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0 }, None)
+            (Live { mode: Mode::Copy, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0, overlay: false }, None)
         );
         let (live, _) = apply_reload(current, Ok(Profile::default()), 3);
-        assert_eq!(live, Live { mode: Mode::Battery, multiplier: 1, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0 });
+        assert_eq!(
+            live,
+            Live { mode: Mode::Battery, multiplier: 1, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0, overlay: false }
+        );
     }
 
     #[test]
     fn multiplier_above_cap_is_clamped_with_note() {
-        let current = Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0 };
+        let current =
+            Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0, overlay: false };
         let (live, note) = apply_reload(current, Ok(Profile { mode: None, multiplier: Some(4), ..Profile::default() }), 2);
         assert_eq!(live.multiplier, 2);
         assert!(note.unwrap().contains("multiplier 4 applies after the game recreates its swapchain"));
@@ -482,7 +497,8 @@ mode = "quality"
 
     #[test]
     fn reload_carries_cadence_and_refresh() {
-        let current = Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0 };
+        let current =
+            Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0, overlay: false };
         let p = Profile { multiplier: Some(3), cadence: Some(Cadence::Auto), refresh: Some(60), ..Profile::default() };
         let (live, _) = apply_reload(current, Ok(p), 4);
         assert_eq!((live.cadence, live.refresh), (Cadence::Auto, Some(60)));
@@ -498,7 +514,7 @@ mode = "quality"
             assert!(parse_config(&format!("[default]\n{bad}\n")).unwrap_err().contains("line 2"), "{bad}");
         }
         let (live, _) = apply_reload(
-            Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0 },
+            Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0, load_cap: 0, overlay: false },
             Ok(Profile { cap: Some(30), ..Profile::default() }),
             4,
         );
@@ -516,6 +532,17 @@ mode = "quality"
         assert_eq!(Settings::from_lookup_and_file(|_: &str| None, Some(&c), "g").load_cap, 85);
         let env = |k: &str| (k == "HAQENGINE_LOAD_CAP").then(|| "0".to_string());
         assert_eq!(Settings::from_lookup_and_file(env, Some(&c), "g").load_cap, 0);
+    }
+
+    #[test]
+    fn config_reads_overlay() {
+        assert_eq!(parsed("[default]\noverlay = 1\n").default.overlay, Some(true));
+        assert_eq!(parsed("[default]\noverlay = 0\n").default.overlay, Some(false));
+        assert!(parse_config("[default]\noverlay = 2\n").unwrap_err().contains("line 2"));
+        let c = parsed("[default]\noverlay = 1\n");
+        assert!(Settings::from_lookup_and_file(|_: &str| None, Some(&c), "g").overlay);
+        let env = |k: &str| (k == "HAQENGINE_OVERLAY").then(|| "0".to_string());
+        assert!(!Settings::from_lookup_and_file(env, Some(&c), "g").overlay);
     }
 
     #[test]

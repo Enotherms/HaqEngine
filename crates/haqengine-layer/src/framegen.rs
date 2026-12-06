@@ -1,6 +1,7 @@
 //! Per-swapchain resources for generated frames. Created once per swapchain, never per frame.
 
 use crate::battery::BatteryResources;
+use crate::overlay::OverlayBuffers;
 use crate::pipelines::Pipelines;
 use crate::pipelines::QualityPipelines;
 use crate::present_watch::PresentWatch;
@@ -25,6 +26,8 @@ const MAX_WAITS: usize = 16;
 const SLOT_WAIT_NS: u64 = 50_000_000;
 /// Longest wait for the screen before queueing a real frame's presents.
 const PACE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(40);
+/// How often the overlay's panel is rendered again.
+const OVERLAY_REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
 /// How often pacing statistics are logged.
 const LOG_EVERY_MS: u64 = 10_000;
 
@@ -138,6 +141,12 @@ pub struct GenState {
     pub load_cap_off_logged: bool,
     /// The real frame rate the load cap starts from.
     pub rate: RateMeter,
+    /// Staging buffers for the status overlay, made on first use.
+    pub overlay: Option<OverlayBuffers>,
+    /// The overlay could not be set up for this swapchain (logged once).
+    pub overlay_off: bool,
+    /// The panel being drawn and when it was rendered.
+    pub overlay_panel: Option<(haqengine_core::overlay::Panel, Instant)>,
 }
 
 /// Which engine recorded a present.
@@ -220,6 +229,9 @@ impl FrameGen {
                 load_cap_shown: None,
                 load_cap_off_logged: false,
                 rate: RateMeter::default(),
+                overlay: None,
+                overlay_off: false,
+                overlay_panel: None,
             }),
         }
     }
@@ -327,6 +339,9 @@ impl FrameGen {
         }
         if let Some(quality) = state.quality.take() {
             quality.destroy(&device.device);
+        }
+        if let Some(overlay) = state.overlay.take() {
+            overlay.destroy(&device.device);
         }
     }
 }
@@ -862,6 +877,12 @@ impl FrameGen {
                 }
             }
         };
+        if crate::state::live().1.overlay {
+            let mut images = [vk::Image::null(); MAX_GENERATED + 1];
+            images[0] = game;
+            images[1..=spares.len()].copy_from_slice(spares);
+            self.record_overlay(st, id, device, cmd, slot_index, &images[..=spares.len()]);
+        }
         if queries != vk::QueryPool::null() {
             d.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, queries, first + stride - 1);
         }
@@ -936,6 +957,56 @@ impl FrameGen {
     }
 
     /// Records copying the game's image into the spare image, leaving both ready to present.
+    /// Draws the status panel onto `images` after the frame's own work. Turns itself off for the
+    /// swapchain, with one log line, when the format or size does not allow it.
+    unsafe fn record_overlay(
+        &self,
+        st: &mut GenState,
+        id: u64,
+        device: &DeviceData,
+        cmd: vk::CommandBuffer,
+        slot: usize,
+        images: &[vk::Image],
+    ) {
+        if st.overlay_off {
+            return;
+        }
+        let bgra = match self.battery_format {
+            Some(PackedFormat::Bgra8) => true,
+            Some(PackedFormat::Rgba8) => false,
+            _ => {
+                st.overlay_off = true;
+                LOG.log(&format!("swapchain {id}: overlay off (needs an 8-bit BGRA or RGBA swapchain)"));
+                return;
+            }
+        };
+        if st.overlay.is_none() {
+            let slots = st.ready.as_ref().map_or(0, |r| r.slots.len());
+            let memory = device.instance.instance.get_physical_device_memory_properties(device.physical_device);
+            match OverlayBuffers::create(&device.device, &memory, slots) {
+                Ok(b) => st.overlay = Some(b),
+                Err(e) => {
+                    st.overlay_off = true;
+                    LOG.log(&format!("swapchain {id}: overlay off (staging buffers: {e:?})"));
+                    return;
+                }
+            }
+        }
+        let now = Instant::now();
+        let stale = st.overlay_panel.as_ref().is_none_or(|(_, at)| now.saturating_duration_since(*at) >= OVERLAY_REFRESH);
+        if stale {
+            let gpu = st.stats.gpu_cost.summary().map(|g| g.mean_ms);
+            let text = haqengine_core::overlay::overlay_text(st.rate.fps(), shown_multiplier(st.mode, st.live_multiplier), gpu);
+            let panel = haqengine_core::overlay::render_panel(&text, haqengine_core::overlay::overlay_scale(self.extent.height));
+            st.overlay_panel = Some((panel, now));
+        }
+        let (Some(buffers), Some((panel, _))) = (st.overlay.as_ref(), st.overlay_panel.as_ref()) else { return };
+        if !buffers.record(&device.device, cmd, slot, panel, bgra, self.extent, images) {
+            st.overlay_off = true;
+            LOG.log(&format!("swapchain {id}: overlay off (the panel does not fit {}x{})", self.extent.width, self.extent.height));
+        }
+    }
+
     unsafe fn record_copy_body(&self, d: &ash::Device, cmd: vk::CommandBuffer, src: vk::Image, dst: vk::Image) {
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let barrier = |image, old, new, src_access, dst_access| {

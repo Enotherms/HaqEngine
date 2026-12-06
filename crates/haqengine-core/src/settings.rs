@@ -74,6 +74,8 @@ pub struct Settings {
     pub load_cap: u32,
     /// Set when `HAQENGINE_LOAD_CAP` held an unknown value.
     pub load_cap_note: Option<String>,
+    /// `HAQENGINE_OVERLAY=1`: draw the status overlay.
+    pub overlay: bool,
 }
 
 impl Settings {
@@ -139,6 +141,8 @@ impl Settings {
                 _ => (0, Some(format!("unknown HAQENGINE_LOAD_CAP {v:?}; no load cap"))),
             },
         };
+        let overlay =
+            matches!(get("HAQENGINE_OVERLAY").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("on") | Some("true"));
         Settings {
             log_path,
             multiplier,
@@ -157,6 +161,7 @@ impl Settings {
             cap_note,
             load_cap,
             load_cap_note,
+            overlay,
         }
     }
 }
@@ -170,12 +175,16 @@ impl Settings {
         let (mode_set, multiplier_set) = (set("HAQENGINE_MODE"), set("HAQENGINE_MULTIPLIER"));
         let (cadence_set, refresh_set) = (set("HAQENGINE_CADENCE"), set("HAQENGINE_REFRESH"));
         let (cap_set, load_cap_set) = (set("HAQENGINE_CAP"), set("HAQENGINE_LOAD_CAP"));
+        let overlay_set = set("HAQENGINE_OVERLAY");
         let mut s = Settings::from_lookup(get);
         if !cap_set {
             s.cap = profile.cap.unwrap_or(0);
         }
         if !load_cap_set {
             s.load_cap = profile.load_cap.unwrap_or(0);
+        }
+        if !overlay_set {
+            s.overlay = profile.overlay.unwrap_or(false);
         }
         if !cadence_set {
             s.cadence = profile.cadence.unwrap_or_default();

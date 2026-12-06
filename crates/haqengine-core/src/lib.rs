@@ -12,6 +12,7 @@ pub mod handle_map;
 pub mod image;
 pub mod load_cap;
 pub mod log;
+pub mod overlay;
 pub mod pacing;
 pub mod packed;
 pub mod phases;
