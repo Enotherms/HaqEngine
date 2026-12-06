@@ -10,6 +10,14 @@ publish = false
 license = "BSD-3-Clause AND MIT"
 repository = "https://github.com/Enotherms/HaqEngine"
 
+[workspace.dependencies]
+ash = { version = "=0.38.0", default-features = false }
+haqengine-core = { path = "crates/haqengine-core" }
+haqengine-shaders = { path = "crates/haqengine-shaders" }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

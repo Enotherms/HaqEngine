@@ -9,3 +9,6 @@ repository.workspace = true
 
 [lib]
 name = "haqengine_shaders"
+
+[lints]
+workspace = true

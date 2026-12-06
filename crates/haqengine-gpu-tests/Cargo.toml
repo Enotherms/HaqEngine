@@ -12,6 +12,9 @@ name = "haqengine-gpu-tests"
 path = "src/main.rs"
 
 [dependencies]
-ash = { version = "=0.38.0", default-features = false, features = ["loaded", "debug", "std"] }
-haqengine-core = { path = "../haqengine-core" }
-haqengine-shaders = { path = "../haqengine-shaders" }
+ash = { workspace = true, features = ["loaded", "debug", "std"] }
+haqengine-core.workspace = true
+haqengine-shaders.workspace = true
+
+[lints]
+workspace = true
