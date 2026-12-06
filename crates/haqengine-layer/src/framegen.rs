@@ -10,6 +10,7 @@ use crate::state::{DeviceData, LOG};
 use ash::vk;
 use ash::vk::Handle;
 use haqengine_core::cadence::{Change, Ladder};
+use haqengine_core::frame_cap::FrameCap;
 use haqengine_core::frame_change::{is_cut, ChangeCounts, StillBuckets, StillDetector};
 use haqengine_core::pacing::pace_target;
 use haqengine_core::{should_log, Cadence, FrameStats, Mode, PackedFormat, MAX_GENERATED};
@@ -126,6 +127,8 @@ pub struct GenState {
     pub ladder: Option<Ladder>,
     /// The "no refresh known" line was logged.
     pub cadence_off_logged: bool,
+    /// Holds real frames to the engine cap while one is set.
+    pub engine_cap: Option<FrameCap>,
 }
 
 /// Which engine recorded a present.
@@ -203,6 +206,7 @@ impl FrameGen {
                 configured_multiplier: multiplier,
                 ladder: None,
                 cadence_off_logged: false,
+                engine_cap: None,
             }),
         }
     }
@@ -508,6 +512,7 @@ impl FrameGen {
             self.apply_live(&mut st, id, device, generation, live);
         }
         self.cadence_step(&mut st, id, start, live);
+        let start = hold_to_cap(&mut st, id, live.cap, start);
         if st.live_multiplier < 2 {
             return pass(&mut st, false);
         }
@@ -1055,6 +1060,35 @@ unsafe fn read_gpu_time(st: &mut GenState, d: &ash::Device, slot_index: usize) {
         let period = ready.timestamp_period_ns;
         st.stats.phases.push(&haqengine_core::phases::phase_durations(&stamps, written, period));
     }
+}
+
+/// Holds this real frame until the engine cap's deadline (`cap_fps` 0 is no cap) and returns when
+/// the rest of the present starts.
+fn hold_to_cap(st: &mut GenState, id: u64, cap_fps: u32, start: Instant) -> Instant {
+    match (cap_fps, st.engine_cap.as_mut()) {
+        (0, None) => return start,
+        (0, Some(_)) => {
+            st.engine_cap = None;
+            LOG.log(&format!("swapchain {id}: engine cap off"));
+            return start;
+        }
+        (fps, Some(c)) if c.fps() != fps => {
+            c.set_fps(fps);
+            LOG.log(&format!("swapchain {id}: engine cap {fps} fps"));
+        }
+        (fps, None) => {
+            st.engine_cap = Some(FrameCap::new(fps));
+            LOG.log(&format!("swapchain {id}: engine cap {fps} fps"));
+        }
+        _ => {}
+    }
+    let Some(cap) = st.engine_cap.as_mut() else { return start };
+    let wait = cap.wait(Instant::now());
+    if wait.is_zero() {
+        return start;
+    }
+    std::thread::sleep(wait);
+    Instant::now()
 }
 
 /// Hands a tagged present that reached the queue to the watch thread.

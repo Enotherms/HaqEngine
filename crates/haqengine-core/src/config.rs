@@ -1,5 +1,6 @@
 //! `conf.toml`: per-game mode and multiplier, read at start and again whenever the file changes.
 
+use crate::frame_cap::CAP_RANGE;
 use crate::pacing::MAX_MULTIPLIER;
 use crate::settings::{parse_cadence, Cadence, Mode, REFRESH_RANGE};
 
@@ -10,6 +11,8 @@ pub struct Profile {
     pub multiplier: Option<u32>,
     pub cadence: Option<Cadence>,
     pub refresh: Option<u32>,
+    /// Engine frame cap in fps; 0 turns it off.
+    pub cap: Option<u32>,
 }
 
 impl Profile {
@@ -19,6 +22,7 @@ impl Profile {
             multiplier: self.multiplier.or(base.multiplier),
             cadence: self.cadence.or(base.cadence),
             refresh: self.refresh.or(base.refresh),
+            cap: self.cap.or(base.cap),
         }
     }
 }
@@ -67,8 +71,8 @@ fn parse_value(raw: &str) -> Option<Value> {
 }
 
 /// Parses the supported subset of TOML: `[default]` and `[game."name"]` sections holding
-/// `mode = "battery" | "copy" | "quality"`, `multiplier = 1..=4`, `cadence = "fixed" | "auto"` and
-/// `refresh = 20..=240`, with `#` comments. Unknown
+/// `mode = "battery" | "copy" | "quality"`, `multiplier = 1..=4`, `cadence = "fixed" | "auto"`,
+/// `refresh = 20..=240` and `cap = 0 | 10..=240`, with `#` comments. Unknown
 /// sections and keys are skipped with a note; a malformed line or a bad mode or multiplier is an
 /// error naming its line number, so a half-finished edit never replaces good settings.
 pub fn parse_config(text: &str) -> Result<(FileConfig, Vec<String>), String> {
@@ -115,6 +119,10 @@ pub fn parse_config(text: &str) -> Result<(FileConfig, Vec<String>), String> {
             ("refresh", Value::Number(hz)) if u32::try_from(hz).is_ok_and(|h| REFRESH_RANGE.contains(&h)) => {
                 profile.refresh = Some(hz as u32)
             }
+            ("cap", Value::Number(fps)) if fps == 0 || u32::try_from(fps).is_ok_and(|f| CAP_RANGE.contains(&f)) => {
+                profile.cap = Some(fps as u32)
+            }
+            ("cap", _) => return Err(format!("line {n}: bad cap, expected 0 (off) or 10..240")),
             ("cadence" | "refresh", _) => {
                 return Err(format!("line {n}: bad {key}, expected cadence = \"fixed\" | \"auto\" or refresh = 20..240"))
             }
@@ -148,6 +156,8 @@ pub struct Live {
     pub multiplier: u32,
     pub cadence: Cadence,
     pub refresh: Option<u32>,
+    /// Engine frame cap in fps; 0 is off.
+    pub cap: u32,
 }
 
 /// Applies a re-read file to the running settings. A file that failed to parse keeps `current`; a
@@ -171,6 +181,7 @@ pub fn apply_reload(current: Live, reloaded: Result<Profile, String>, cap: u32) 
             multiplier,
             cadence: profile.cadence.unwrap_or_default(),
             refresh: profile.refresh,
+            cap: profile.cap.unwrap_or(0),
         },
         note,
     )
@@ -338,7 +349,7 @@ mode = "quality"
 
     #[test]
     fn bad_config_keeps_previous() {
-        let current = Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None };
+        let current = Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None, cap: 0 };
         let (live, note) = apply_reload(current, Err("line 2: missing =".into()), 3);
         assert_eq!(live, current);
         assert!(note.unwrap().contains("line 2"));
@@ -346,16 +357,16 @@ mode = "quality"
 
     #[test]
     fn reload_applies_profile_and_falls_back_to_built_in() {
-        let current = Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None };
+        let current = Live { mode: Mode::Battery, multiplier: 3, cadence: Cadence::Fixed, refresh: None, cap: 0 };
         let (live, note) = apply_reload(current, Ok(Profile { mode: Some(Mode::Copy), multiplier: Some(2), ..Profile::default() }), 3);
-        assert_eq!((live, note), (Live { mode: Mode::Copy, multiplier: 2, cadence: Cadence::Fixed, refresh: None }, None));
+        assert_eq!((live, note), (Live { mode: Mode::Copy, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0 }, None));
         let (live, _) = apply_reload(current, Ok(Profile::default()), 3);
-        assert_eq!(live, Live { mode: Mode::Battery, multiplier: 1, cadence: Cadence::Fixed, refresh: None });
+        assert_eq!(live, Live { mode: Mode::Battery, multiplier: 1, cadence: Cadence::Fixed, refresh: None, cap: 0 });
     }
 
     #[test]
     fn multiplier_above_cap_is_clamped_with_note() {
-        let current = Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None };
+        let current = Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0 };
         let (live, note) = apply_reload(current, Ok(Profile { mode: None, multiplier: Some(4), ..Profile::default() }), 2);
         assert_eq!(live.multiplier, 2);
         assert!(note.unwrap().contains("multiplier 4 applies after the game recreates its swapchain"));
@@ -457,12 +468,35 @@ mode = "quality"
 
     #[test]
     fn reload_carries_cadence_and_refresh() {
-        let current = Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None };
+        let current = Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0 };
         let p = Profile { multiplier: Some(3), cadence: Some(Cadence::Auto), refresh: Some(60), ..Profile::default() };
         let (live, _) = apply_reload(current, Ok(p), 4);
         assert_eq!((live.cadence, live.refresh), (Cadence::Auto, Some(60)));
         let (live, _) = apply_reload(live, Ok(Profile::default()), 4);
         assert_eq!((live.cadence, live.refresh), (Cadence::Fixed, None));
+    }
+
+    #[test]
+    fn config_reads_cap() {
+        assert_eq!(parsed("[default]\ncap = 30\n").default.cap, Some(30));
+        assert_eq!(parsed("[default]\ncap = 0\n").default.cap, Some(0));
+        for bad in ["cap = 5", "cap = 241", "cap = -1", "cap = \"30\""] {
+            assert!(parse_config(&format!("[default]\n{bad}\n")).unwrap_err().contains("line 2"), "{bad}");
+        }
+        let (live, _) = apply_reload(
+            Live { mode: Mode::Battery, multiplier: 2, cadence: Cadence::Fixed, refresh: None, cap: 0 },
+            Ok(Profile { cap: Some(30), ..Profile::default() }),
+            4,
+        );
+        assert_eq!(live.cap, 30);
+    }
+
+    #[test]
+    fn env_cap_overrides_file() {
+        let c = parsed("[default]\ncap = 30\n");
+        assert_eq!(Settings::from_lookup_and_file(|_: &str| None, Some(&c), "g").cap, 30);
+        let env = |k: &str| (k == "HAQENGINE_CAP").then(|| "0".to_string());
+        assert_eq!(Settings::from_lookup_and_file(env, Some(&c), "g").cap, 0);
     }
 
     #[test]

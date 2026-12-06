@@ -4,6 +4,7 @@ pub mod blend;
 pub mod cadence;
 pub mod config;
 pub mod flow;
+pub mod frame_cap;
 pub mod frame_change;
 pub mod fsr3_flow;
 pub mod fsr3_interp;

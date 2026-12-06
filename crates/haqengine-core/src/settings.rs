@@ -66,6 +66,10 @@ pub struct Settings {
     pub refresh: Option<u32>,
     /// Set when `HAQENGINE_CADENCE` or `HAQENGINE_REFRESH` held an unknown value.
     pub cadence_note: Option<String>,
+    /// `HAQENGINE_CAP`: the engine frame cap in fps (0 is off).
+    pub cap: u32,
+    /// Set when `HAQENGINE_CAP` held an unknown value.
+    pub cap_note: Option<String>,
 }
 
 impl Settings {
@@ -117,6 +121,13 @@ impl Settings {
                 }
             },
         };
+        let (cap, cap_note) = match get("HAQENGINE_CAP").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+            None => (0, None),
+            Some(v) => match v.parse::<u32>() {
+                Ok(fps) if fps == 0 || crate::frame_cap::CAP_RANGE.contains(&fps) => (fps, None),
+                _ => (0, Some(format!("unknown HAQENGINE_CAP {v:?}; no engine cap"))),
+            },
+        };
         Settings {
             log_path,
             multiplier,
@@ -131,6 +142,8 @@ impl Settings {
             cadence,
             refresh,
             cadence_note,
+            cap,
+            cap_note,
         }
     }
 }
@@ -143,7 +156,11 @@ impl Settings {
         let set = |k: &str| get(k).is_some_and(|v| !v.trim().is_empty());
         let (mode_set, multiplier_set) = (set("HAQENGINE_MODE"), set("HAQENGINE_MULTIPLIER"));
         let (cadence_set, refresh_set) = (set("HAQENGINE_CADENCE"), set("HAQENGINE_REFRESH"));
+        let cap_set = set("HAQENGINE_CAP");
         let mut s = Settings::from_lookup(get);
+        if !cap_set {
+            s.cap = profile.cap.unwrap_or(0);
+        }
         if !cadence_set {
             s.cadence = profile.cadence.unwrap_or_default();
         }
@@ -169,6 +186,7 @@ impl Settings {
             .chain(self.multiplier_note.iter())
             .chain(self.measure_note.iter())
             .chain(self.cadence_note.iter())
+            .chain(self.cap_note.iter())
             .chain(self.config_notes.iter())
             .cloned()
             .collect()
@@ -352,6 +370,15 @@ mod tests {
         assert!(s.notes().iter().any(|n| n.contains("smooth")));
         let s = Settings::from_lookup(env(&[("HAQENGINE_REFRESH", "500")]));
         assert_eq!(s.refresh, None);
+        assert!(s.notes().iter().any(|n| n.contains("500")));
+    }
+
+    #[test]
+    fn cap_parses_and_rejects_garbage() {
+        assert_eq!(Settings::from_lookup(env(&[])).cap, 0);
+        assert_eq!(Settings::from_lookup(env(&[("HAQENGINE_CAP", "30")])).cap, 30);
+        let s = Settings::from_lookup(env(&[("HAQENGINE_CAP", "500")]));
+        assert_eq!(s.cap, 0);
         assert!(s.notes().iter().any(|n| n.contains("500")));
     }
 
