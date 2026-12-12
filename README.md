@@ -84,7 +84,7 @@ multiplier = 3
 
 The file takes the same settings in lower case without the prefix: `mode`, `multiplier`, `cadence`, `refresh`, `cap`, `load_cap` and `overlay` (`0` or `1`).
 
-A game section applies when its name is the value of `HAQENGINE_PROFILE`, or else when it starts with the game's process name.
+A game section applies when its name is the value of `HAQENGINE_PROFILE`, or else when it is the game's process name. Linux cuts process names to 15 characters, so a 15-character name such as `Client-Win64-Sh` also matches a section that starts with it, like `Client-Win64-Shipping`.
 
 Before allocating, HaqEngine checks the GPU memory the driver reports as free and leaves room for the game; when there is not enough, generation stays off for that swapchain and the log says why.
 

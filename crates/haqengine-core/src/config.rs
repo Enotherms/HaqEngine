@@ -151,14 +151,22 @@ pub fn parse_config(text: &str) -> Result<(FileConfig, Vec<String>), String> {
     Ok((config, notes))
 }
 
+/// Linux keeps at most this many bytes of a process name in `/proc/self/comm`.
+const COMM_LEN: usize = 15;
+
 /// The profile for this process: `[default]`, overlaid by the game section chosen by
-/// `HAQENGINE_PROFILE` (exact name) or else the first whose name starts with `process` (Linux
-/// truncates process names to 15 bytes).
+/// `HAQENGINE_PROFILE` (exact name), else the one named exactly like the process, else, when the
+/// name is 15 bytes long and so may have been cut by Linux, the first whose name starts with it.
 pub fn resolve(file: Option<&FileConfig>, process: &str, profile_env: Option<&str>) -> Profile {
     let Some(file) = file else { return Profile::default() };
     let game = match profile_env {
         Some(name) => file.games.iter().find(|(g, _)| g == name),
-        None => file.games.iter().find(|(g, _)| !process.is_empty() && g.starts_with(process)),
+        None if process.is_empty() => None,
+        None => file
+            .games
+            .iter()
+            .find(|(g, _)| g == process)
+            .or_else(|| file.games.iter().find(|(g, _)| process.len() == COMM_LEN && g.starts_with(process))),
     };
     game.map_or(file.default, |(_, p)| p.over(file.default))
 }
@@ -343,6 +351,14 @@ mode = "quality"
         );
         assert_eq!(resolve(Some(&c), "vkcube", None), Profile { mode: Some(Mode::Battery), multiplier: Some(2), ..Profile::default() });
         assert_eq!(resolve(None, "vkcube", None), Profile::default());
+    }
+
+    #[test]
+    fn a_short_complete_name_needs_an_exact_match() {
+        let (c, _) = parse_config("[game.\"GameLauncher.exe\"]\nmultiplier = 4\n[game.\"Game\"]\nmultiplier = 3\n").expect("parses");
+        assert_eq!(resolve(Some(&c), "Game", None).multiplier, Some(3));
+        assert_eq!(resolve(Some(&c), "Gam", None).multiplier, None, "a name under 15 bytes is complete, not cut");
+        assert_eq!(resolve(Some(&c), "GameLauncher.ex", None).multiplier, Some(4), "15 bytes may be a cut name");
     }
 
     #[test]
