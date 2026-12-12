@@ -544,7 +544,7 @@ impl FrameGen {
         if self.still_screen(&mut st, d, slot_index) {
             return self.present_still(&mut st, id, device, queue, pi, slot, slot_index, game_index, start);
         }
-        let count = self.generated_now(&st);
+        let mut count = self.generated_now(&st);
         let tag = self.pacing_ready(&mut st, id, device, swapchain, pi);
         if tag && crate::state::SETTINGS.pacing {
             if let (Some(target), Some(w)) = (pace_target(st.last_present_id), st.watch.as_ref()) {
@@ -570,7 +570,8 @@ impl FrameGen {
                     return pass(&mut st, false);
                 }
                 AcquireAction::SkipThisFrame => {
-                    return self.give_back(&mut st, device, queue, pi, swapchain, &spares[..k], &slot.acquired[..k], id, start, true);
+                    count = k;
+                    break;
                 }
                 AcquireAction::Disable => {
                     self.disable(id, "acquiring a spare image", r);
