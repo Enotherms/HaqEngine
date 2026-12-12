@@ -14,7 +14,7 @@ Version 0.2.2, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in Ste
 
 [HaqGen](https://github.com/Enotherms/HaqGen) 0.1.5 or newer installs HaqEngine from its Quick Access panel: press **Install HaqEngine** in the **Engine (experimental)** row. HaqGen downloads the release it is pinned to, checks its checksum and installs it, and offers **Update HaqEngine** when it ships a newer version. Then choose **HaqEngine** per game; HaqGen sets the launch variables below for you.
 
-<img src="assets/haqgen-engine.png" width="260" alt="HaqGen's Engine row with HaqEngine selected, next to presets and the FPS cap">
+<img src="assets/haqgen-engine.png" width="260" alt="HaqGen's Engine row with HaqEngine selected, its options and the FPS cap">
 
 ### By hand
 
