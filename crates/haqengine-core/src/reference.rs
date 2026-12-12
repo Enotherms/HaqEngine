@@ -62,11 +62,7 @@ pub fn compare_f32(expected: &Image<f32>, actual: &Image<f32>, tol: f32) -> Comp
 /// Compares two-component float images (motion vectors); NaN in `actual` counts as over tolerance.
 pub fn compare_rg32f(expected: &Image<[f32; 2]>, actual: &Image<[f32; 2]>, tol: f32) -> CompareReport {
     compare(expected, actual, tol, |e, a| {
-        if a[0].is_nan() || a[1].is_nan() {
-            f32::INFINITY
-        } else {
-            (e[0] - a[0]).abs().max((e[1] - a[1]).abs())
-        }
+        if a[0].is_nan() || a[1].is_nan() { f32::INFINITY } else { (e[0] - a[0]).abs().max((e[1] - a[1]).abs()) }
     })
 }
 

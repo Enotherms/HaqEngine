@@ -2,7 +2,7 @@
 //! of the pixel's block and its edge neighbours, chosen by a 3×3 window of 8-bit luma.
 
 use crate::flow::Flow;
-use crate::frame_change::{is_cut, ChangeCounts};
+use crate::frame_change::{ChangeCounts, is_cut};
 use crate::image::{Image, Rgba8};
 use crate::packed::PackedFormat;
 
@@ -242,15 +242,7 @@ pub fn battery_blend_reference(
             let b = crate::flow::bilinear(cur, px + (1.0 - t) * v[0], py + (1.0 - t) * v[1]);
             let mut c = [0u8, 0, 0, 255];
             for i in 0..3 {
-                let value = if disagree {
-                    if t >= 0.5 {
-                        b[i]
-                    } else {
-                        a[i]
-                    }
-                } else {
-                    a[i] * (1.0 - t) + b[i] * t
-                };
+                let value = if disagree { if t >= 0.5 { b[i] } else { a[i] } } else { a[i] * (1.0 - t) + b[i] * t };
                 c[i] = (value + 0.5).floor().clamp(0.0, 255.0) as u8;
             }
             out.set(x, y, c);
@@ -329,15 +321,7 @@ pub fn battery_blend_packed_with_tiles(
             let b = bilinear_packed(f, cur, px + (1.0 - t) * v[0], py + (1.0 - t) * v[1]);
             let mut c = [0.0f32, 0.0, 0.0, 1.0];
             for i in 0..3 {
-                c[i] = if disagree {
-                    if t >= 0.5 {
-                        b[i]
-                    } else {
-                        a[i]
-                    }
-                } else {
-                    a[i] * (1.0 - t) + b[i] * t
-                };
+                c[i] = if disagree { if t >= 0.5 { b[i] } else { a[i] } } else { a[i] * (1.0 - t) + b[i] * t };
             }
             out.set(x, y, pack(f, c));
         }

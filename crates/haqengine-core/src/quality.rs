@@ -79,11 +79,7 @@ pub enum QualityStep {
 /// A copy when there is no previous frame; otherwise interpolation, also during FSR 3's warm-up,
 /// when the flow is zero and the blend still produces a valid frame.
 pub fn quality_step(has_prev: bool, _frames_since_reset: u32) -> QualityStep {
-    if has_prev {
-        QualityStep::Interpolate
-    } else {
-        QualityStep::CopyAndPrime
-    }
+    if has_prev { QualityStep::Interpolate } else { QualityStep::CopyAndPrime }
 }
 
 #[cfg(test)]

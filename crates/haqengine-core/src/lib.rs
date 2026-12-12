@@ -24,10 +24,10 @@ pub mod settings;
 pub mod stats;
 
 pub use handle_map::HandleMap;
-pub use image::{checker, gradient, noise, shift, Image, Rgba8};
-pub use log::{Logger, LOG_CAP_BYTES};
-pub use pacing::{blend_times, MAX_GENERATED, MAX_MULTIPLIER};
+pub use image::{Image, Rgba8, checker, gradient, noise, shift};
+pub use log::{LOG_CAP_BYTES, Logger};
+pub use pacing::{MAX_GENERATED, MAX_MULTIPLIER, blend_times};
 pub use packed::PackedFormat;
-pub use reference::{blend, compare_f32, compare_rg32f, compare_rgba8, luma_downsample, CompareReport, Mismatch};
-pub use settings::{process_name, Cadence, Mode, Settings};
-pub use stats::{should_log, FrameStats, Summary, STATS_CAPACITY};
+pub use reference::{CompareReport, Mismatch, blend, compare_f32, compare_rg32f, compare_rgba8, luma_downsample};
+pub use settings::{Cadence, Mode, Settings, process_name};
+pub use stats::{FrameStats, STATS_CAPACITY, Summary, should_log};

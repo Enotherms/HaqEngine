@@ -6,16 +6,16 @@ use crate::pipelines::Pipelines;
 use crate::pipelines::QualityPipelines;
 use crate::present_watch::PresentWatch;
 use crate::quality::QualityResources;
-use crate::queue::{queue_can_transfer, QUEUES};
+use crate::queue::{QUEUES, queue_can_transfer};
 use crate::state::{DeviceData, LOG};
 use ash::vk;
 use ash::vk::Handle;
 use haqengine_core::cadence::Ladder;
 use haqengine_core::frame_cap::FrameCap;
-use haqengine_core::frame_change::{is_cut, ChangeCounts, StillBuckets, StillDetector};
+use haqengine_core::frame_change::{ChangeCounts, StillBuckets, StillDetector, is_cut};
 use haqengine_core::load_cap::{LoadCap, RateMeter};
 use haqengine_core::pacing::pace_target;
-use haqengine_core::{should_log, FrameStats, Mode, PackedFormat, MAX_GENERATED};
+use haqengine_core::{FrameStats, MAX_GENERATED, Mode, PackedFormat, should_log};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Instant;
@@ -379,11 +379,7 @@ impl FrameGen {
     fn generated_now(&self, st: &GenState) -> usize {
         let quality = st.mode == Mode::Quality && !st.quality_failed;
         let battery = st.mode != Mode::Copy && self.battery_format.is_some() && !st.battery_failed && !quality;
-        if battery {
-            crate::battery::outputs_for_multiplier(st.live_multiplier).min(self.max_generated())
-        } else {
-            1
-        }
+        if battery { crate::battery::outputs_for_multiplier(st.live_multiplier).min(self.max_generated()) } else { 1 }
     }
 
     /// Applies a live config change to this swapchain: the multiplier at once (within what the
@@ -1201,11 +1197,7 @@ pub fn timing_queries(timing: bool, valid_bits: u32, slots: usize) -> u32 {
 
 /// Frames shown per second in a log window with `real` real and `generated` generated presents.
 pub fn out_fps(real_fps: f32, real: u64, generated: u64) -> f32 {
-    if real == 0 {
-        real_fps
-    } else {
-        real_fps * (real + generated) as f32 / real as f32
-    }
+    if real == 0 { real_fps } else { real_fps * (real + generated) as f32 / real as f32 }
 }
 
 /// The log line's change fields.
@@ -1221,11 +1213,7 @@ pub fn effective_multiplier(live: u32, created: u32) -> u32 {
 /// Frames per real frame the engine `mode` shows at multiplier `m`: Quality and copy mode make
 /// one generated frame.
 pub fn shown_multiplier(mode: Mode, m: u32) -> u32 {
-    if mode == Mode::Battery {
-        m
-    } else {
-        m.min(2)
-    }
+    if mode == Mode::Battery { m } else { m.min(2) }
 }
 
 /// Which resources a switch from `from` to `to` frees: `(battery, quality)`. Copy mode keeps
@@ -1279,11 +1267,7 @@ pub fn combine_present_results(copy: vk::Result, real: vk::Result) -> vk::Result
             _ => 0,
         }
     }
-    if severity(copy) > severity(real) {
-        copy
-    } else {
-        real
-    }
+    if severity(copy) > severity(real) { copy } else { real }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

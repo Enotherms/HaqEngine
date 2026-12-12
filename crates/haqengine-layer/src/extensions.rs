@@ -1,9 +1,9 @@
 //! Hides device extensions that conflict with frame generation.
 
 use crate::guard::guard;
-use crate::state::{dispatch_key, multiplier, INSTANCES};
+use crate::state::{INSTANCES, dispatch_key, multiplier};
 use ash::vk;
-use std::ffi::{c_char, CStr};
+use std::ffi::{CStr, c_char};
 use std::sync::Once;
 
 static HID_REPORTED: Once = Once::new();
@@ -30,11 +30,7 @@ pub unsafe fn write_out(list: &[vk::ExtensionProperties], count: *mut u32, props
     let n = (*count as usize).min(list.len());
     std::ptr::copy_nonoverlapping(list.as_ptr(), props, n);
     *count = n as u32;
-    if n < list.len() {
-        vk::Result::INCOMPLETE
-    } else {
-        vk::Result::SUCCESS
-    }
+    if n < list.len() { vk::Result::INCOMPLETE } else { vk::Result::SUCCESS }
 }
 
 pub unsafe extern "system" fn enumerate_device_extension_properties(

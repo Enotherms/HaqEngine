@@ -4,8 +4,8 @@
 use crate::pipelines::{Pass, Pipelines};
 use crate::state::DeviceData;
 use ash::vk;
-use haqengine_core::flow::{level_radius, BLOCK, LEVELS};
 use haqengine_core::PackedFormat;
+use haqengine_core::flow::{BLOCK, LEVELS, level_radius};
 
 /// Luma pyramid sizes for a frame: half resolution, then halving, rounding up.
 pub fn level_sizes(w: u32, h: u32) -> [(u32, u32); LEVELS] {
@@ -58,11 +58,7 @@ pub enum BatteryStep {
 }
 
 pub fn battery_step(has_prev: bool, extent_changed: bool) -> BatteryStep {
-    if has_prev && !extent_changed {
-        BatteryStep::Interpolate
-    } else {
-        BatteryStep::CopyAndPrime
-    }
+    if has_prev && !extent_changed { BatteryStep::Interpolate } else { BatteryStep::CopyAndPrime }
 }
 
 const RAW_OUT: usize = 2;
@@ -76,11 +72,7 @@ const TILES: usize = COUNTERS + 1;
 const IMAGE_COUNT: usize = TILES + 1;
 /// Outputs after the first live past the fixed images: output `k >= 1` is `IMAGE_COUNT + k - 1`.
 fn out_image(k: usize) -> usize {
-    if k == 0 {
-        RAW_OUT
-    } else {
-        IMAGE_COUNT + k - 1
-    }
+    if k == 0 { RAW_OUT } else { IMAGE_COUNT + k - 1 }
 }
 
 /// Generated frames per real frame that Battery prepares output images for at multiplier `m`.

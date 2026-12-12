@@ -1,12 +1,12 @@
 //! The GPU test cases: each runs one shader on a test image and compares with the CPU reference.
 
 use crate::fsr3::run_sequence;
-use crate::gpu::{push_bytes, Bind, Gpu, StorageImage};
+use crate::gpu::{Bind, Gpu, StorageImage, push_bytes};
 use ash::vk;
-use haqengine_core::flow::{self, level_radius, Flow, BLOCK, LEVELS};
+use haqengine_core::flow::{self, BLOCK, Flow, LEVELS, level_radius};
 use haqengine_core::packed::{self, PackedFormat};
 use haqengine_core::{
-    blend, checker, compare_f32, compare_rg32f, compare_rgba8, gradient, luma_downsample, noise, shift, CompareReport, Image, Rgba8,
+    CompareReport, Image, Rgba8, blend, checker, compare_f32, compare_rg32f, compare_rgba8, gradient, luma_downsample, noise, shift,
 };
 use haqengine_shaders::{
     BLEND, BLOCK_MATCH, FLOW_MEDIAN, LUMA_DOWNSAMPLE, LUMA_DOWNSAMPLE_PACKED, LUMA_REDUCE, WARP_BLEND, WARP_BLEND_PACKED,
@@ -993,11 +993,7 @@ fn mean_err(a: &Image<Rgba8>, b: &Image<Rgba8>, keep: impl Fn(u32, u32) -> bool)
             }
         }
     }
-    if n == 0 {
-        f64::NAN
-    } else {
-        sum as f64 / n as f64
-    }
+    if n == 0 { f64::NAN } else { sum as f64 / n as f64 }
 }
 
 /// Battery's frame between the last two frames, computed exactly as its GPU passes do.

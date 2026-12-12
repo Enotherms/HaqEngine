@@ -18,6 +18,9 @@ pub const MISS: f32 = 0.93;
 pub const HOLD: f32 = 0.97;
 /// A lower multiplier is tried only when the game's own work fits in this share of its frame time.
 pub const WORK_ROOM: f32 = 0.85;
+/// A lower multiplier counts as kept only after holding this long; stepping back up sooner counts
+/// as a failed trial, so a game that hovers between two rates does not flip back and forth.
+pub const KEPT_AFTER: Duration = Duration::from_secs(20);
 /// Wait after each failed trial, by failure count (the last repeats).
 pub const BACKOFF: [Duration; 4] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30), Duration::from_secs(60)];
 
@@ -41,6 +44,8 @@ pub struct Change {
 struct Trial {
     from: u32,
     passes: u32,
+    /// The first window after the switch is still the game adjusting to the new pace.
+    settling: bool,
 }
 
 /// Per-swapchain multiplier choice, fed once per real frame.
@@ -58,6 +63,8 @@ pub struct Ladder {
     trial: Option<Trial>,
     failures: u32,
     retry_at: Option<Instant>,
+    /// When the last trial passed; until `KEPT_AFTER` later, stepping back up is a failure.
+    accepted_at: Option<Instant>,
 }
 
 impl Ladder {
@@ -78,6 +85,7 @@ impl Ladder {
             trial: None,
             failures: 0,
             retry_at: None,
+            accepted_at: None,
         }
     }
 
@@ -134,6 +142,10 @@ impl Ladder {
     fn judge(&mut self, at: Instant, rate: f32, work_ms: f32) -> Option<Change> {
         let need = self.need(self.m);
         if let Some(trial) = self.trial.as_mut() {
+            if trial.settling {
+                trial.settling = false;
+                return None;
+            }
             if rate < MISS * need {
                 let to = trial.from;
                 self.trial = None;
@@ -144,9 +156,13 @@ impl Ladder {
             trial.passes += 1;
             if trial.passes >= PASSES_TO_ACCEPT {
                 self.trial = None;
-                self.failures = 0;
+                self.accepted_at = Some(at);
             }
             return None;
+        }
+        if self.accepted_at.is_some_and(|a| at.saturating_duration_since(a) >= KEPT_AFTER) {
+            self.accepted_at = None;
+            self.failures = 0;
         }
         if self.rates.len() == HOLDS_TO_TRY_DOWN {
             self.rates.pop_front();
@@ -158,6 +174,10 @@ impl Ladder {
             return None;
         }
         if self.misses >= MISSES_TO_STEP_UP && self.m < self.max {
+            if self.accepted_at.take().is_some() {
+                self.failures += 1;
+                self.retry_at = Some(at + BACKOFF[(self.failures as usize - 1).min(BACKOFF.len() - 1)]);
+            }
             return Some(self.change(at, self.m + 1, rate, false));
         }
         let holding = self.rates.len() == HOLDS_TO_TRY_DOWN && self.rates.iter().all(|&r| r >= HOLD * need);
@@ -165,7 +185,7 @@ impl Ladder {
         let room = work_ms < WORK_ROOM * lower_frame_ms;
         let may_retry = self.retry_at.is_none_or(|r| at >= r);
         if self.m > MIN_MULTIPLIER && holding && room && may_retry {
-            self.trial = Some(Trial { from: self.m, passes: 0 });
+            self.trial = Some(Trial { from: self.m, passes: 0, settling: true });
             return Some(self.change(at, self.m - 1, rate, true));
         }
         None
@@ -305,15 +325,15 @@ mod tests {
         r.feed(20.0, 3.1, 12.0, 60);
         assert_eq!(r.moves(), [(3, 2, true)]);
         let tried = r.changes[0].0;
-        r.feed(26.0, 1.5, 12.0, 60);
+        r.feed(26.0, 2.5, 12.0, 60);
         assert_eq!(r.moves(), [(3, 2, true), (2, 3, false)]);
         let back = r.changes[1].0;
-        assert!(back - tried <= ms(1100));
+        assert!(back - tried <= ms(2100), "the window after the switch settles, the next one decides");
         r.feed_to(20.0, back + BACKOFF[0] - ms(100), 12.0, 60);
         assert_eq!(r.changes.len(), 2, "no trial inside the 5 s back-off");
         let (at, c) = r.feed_until_change(20.0, 2.0, 12.0, 60).expect("trial after the back-off");
         assert!(c.trial && at - back >= BACKOFF[0]);
-        r.feed(26.0, 1.5, 12.0, 60);
+        r.feed(26.0, 2.5, 12.0, 60);
         assert_eq!(r.changes.len(), 4);
         let back2 = r.changes[3].0;
         r.feed_to(20.0, back2 + BACKOFF[1] - ms(100), 12.0, 60);
@@ -323,11 +343,22 @@ mod tests {
     }
 
     #[test]
+    fn the_window_right_after_a_trial_switch_is_not_judged() {
+        let mut r = Run::new(3, 3);
+        r.feed(20.0, 3.1, 12.0, 60);
+        assert_eq!(r.moves(), [(3, 2, true)]);
+        r.feed(21.0, 1.0, 12.0, 60);
+        r.feed(30.0, 4.0, 12.0, 60);
+        assert_eq!(r.moves(), [(3, 2, true)], "the game needed a second to speed up; the trial still passes");
+        assert_eq!(r.ladder.multiplier(), 2);
+    }
+
+    #[test]
     fn accepted_trial_clears_failures() {
         let ms = Duration::from_millis;
         let mut r = Run::new(3, 3);
         r.feed(20.0, 3.1, 12.0, 60);
-        r.feed(26.0, 1.5, 12.0, 60);
+        r.feed(26.0, 2.5, 12.0, 60);
         let back = r.changes[1].0;
         r.feed_to(20.0, back + BACKOFF[0] - ms(100), 12.0, 60);
         let (_, c) = r.feed_until_change(20.0, 2.0, 12.0, 60).expect("second trial");
@@ -335,11 +366,39 @@ mod tests {
         r.feed(30.0, 3.0, 12.0, 60);
         assert_eq!(r.ladder.multiplier(), 2);
         assert_eq!(r.changes.len(), 3, "trial accepted");
+        r.feed(30.0, KEPT_AFTER.as_secs_f64() + 1.0, 12.0, 60);
         r.feed(26.0, 2.5, 12.0, 60);
         assert_eq!(r.moves().last(), Some(&(2, 3, false)));
         let up = r.changes.last().unwrap().0;
         let (at, c) = r.feed_until_change(20.0, 4.5, 12.0, 60).expect("trial again");
-        assert!(c.trial && at - up < BACKOFF[0], "failures were cleared, so no back-off applies");
+        assert!(c.trial && at - up < BACKOFF[0], "2x was kept long enough, so failures were cleared");
+    }
+
+    #[test]
+    fn hovering_between_two_rates_backs_off_instead_of_flipping() {
+        let ms = Duration::from_millis;
+        let mut r = Run::new(3, 3);
+        r.feed(20.0, 3.1, 12.0, 60);
+        assert_eq!(r.moves(), [(3, 2, true)]);
+        r.feed(30.0, 4.0, 12.0, 60);
+        assert_eq!(r.ladder.multiplier(), 2, "the trial passed");
+        r.feed(26.0, 3.5, 12.0, 60);
+        assert_eq!(r.ladder.multiplier(), 3, "then the game fell short again");
+        let up = r.changes.last().unwrap().0;
+        r.feed_to(20.0, up + BACKOFF[0] - ms(100), 12.0, 60);
+        assert_eq!(r.changes.len(), 2, "stepping up soon after a passed trial counts as a failure");
+        let mut flips = r.changes.len();
+        for _ in 0..4 {
+            if let Some((at, c)) = r.feed_until_change(20.0, 70.0, 12.0, 60) {
+                assert!(c.trial);
+                r.feed(30.0, 4.0, 12.0, 60);
+                r.feed(26.0, 3.5, 12.0, 60);
+                assert!(at - up >= BACKOFF[0]);
+            }
+            flips = r.changes.len();
+        }
+        let span = r.changes.last().unwrap().0 - r.changes[0].0;
+        assert!(span >= BACKOFF[0] + BACKOFF[1] + BACKOFF[2], "waits grow: {} changes over {span:?}", flips);
     }
 
     #[test]

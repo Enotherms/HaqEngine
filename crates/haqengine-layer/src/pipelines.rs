@@ -3,8 +3,8 @@
 use ash::vk;
 use haqengine_core::PackedFormat;
 use haqengine_shaders::{
-    BindingKind, Fsr3Pass, Shader, BATTERY_BLEND_PACKED, BLOCK_MATCH, CUT_FIXUP, FI_BLEND_PACKED, FLOW_MEDIAN, LUMA_DOWNSAMPLE_PACKED,
-    LUMA_REDUCE, OF_PASSES,
+    BATTERY_BLEND_PACKED, BLOCK_MATCH, BindingKind, CUT_FIXUP, FI_BLEND_PACKED, FLOW_MEDIAN, Fsr3Pass, LUMA_DOWNSAMPLE_PACKED, LUMA_REDUCE,
+    OF_PASSES, Shader,
 };
 
 /// The packed layout of a swapchain format, or `None` when battery mode cannot read it.

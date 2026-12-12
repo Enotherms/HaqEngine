@@ -2,7 +2,7 @@
 
 use crate::state::LOG;
 use haqengine_core::HandleMap;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 
 static REPORTED: LazyLock<HandleMap<()>> = LazyLock::new(HandleMap::new);

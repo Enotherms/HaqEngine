@@ -6,7 +6,7 @@ It is tuned for the Deck's GPU: the default Battery mode costs about 2 ms of GPU
 
 ## Status
 
-Version 0.2.0, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in SteamOS gaming mode with Wuthering Waves, Monster Hunter Wilds and Arknights: Endfield through Proton. Other Vulkan games, including DirectX games running through DXVK or vkd3d-proton, should work but are untested.
+Version 0.2.1, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in SteamOS gaming mode with Wuthering Waves, Monster Hunter Wilds and Arknights: Endfield through Proton. Other Vulkan games, including DirectX games running through DXVK or vkd3d-proton, should work but are untested.
 
 ## Install
 
@@ -21,8 +21,8 @@ Version 0.2.0, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in Ste
 On the Deck, in desktop mode or over SSH:
 
 ```sh
-tar -xzf haqengine-0.2.0-x86_64-linux.tar.gz
-sh haqengine-0.2.0-x86_64-linux/install.sh
+tar -xzf haqengine-0.2.1-x86_64-linux.tar.gz
+sh haqengine-0.2.1-x86_64-linux/install.sh
 ```
 
 This copies `libhaqengine.so` to `~/.local/lib` and writes the layer manifest to `~/.local/share/vulkan/implicit_layer.d/haqengine.json`. Nothing outside your home folder is touched. `uninstall.sh` removes both files.

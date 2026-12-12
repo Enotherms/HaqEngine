@@ -383,7 +383,7 @@ mod tests {
 
     #[test]
     fn luma_half_reference_rounds_exactly() {
-        use crate::packed::{to_packed, PackedFormat};
+        use crate::packed::{PackedFormat, to_packed};
         let mut img = crate::Image::new(3, 1, [0u8, 0, 0, 255]);
         img.set(0, 0, [255, 255, 255, 255]);
         img.set(1, 0, [255, 255, 255, 255]);

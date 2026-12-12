@@ -2,7 +2,7 @@
 
 use crate::guard::guard;
 use crate::loader_abi::find_instance_link;
-use crate::state::{dispatch_key, InstanceData, INSTANCES, LOG};
+use crate::state::{INSTANCES, InstanceData, LOG, dispatch_key};
 use ash::vk;
 use haqengine_core::process_name;
 use std::sync::{Arc, Once};

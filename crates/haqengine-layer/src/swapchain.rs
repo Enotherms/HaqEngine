@@ -1,11 +1,11 @@
 //! Swapchain and present pass-through. M0 only counts presents and forwards everything unchanged.
 
-use crate::chain::{present_ext_size, swapchain_ext_size, ChainCopy, PrefixCopy};
+use crate::chain::{ChainCopy, PrefixCopy, present_ext_size, swapchain_ext_size};
 use crate::framegen::FrameGen;
 use crate::guard::guard;
 use crate::pipelines::packed_format;
 use crate::plan::plan_swapchain_with;
-use crate::state::{device_can_transfer, dispatch_key, multiplier, DeviceData, DEVICES, LOG};
+use crate::state::{DEVICES, DeviceData, LOG, device_can_transfer, dispatch_key, multiplier};
 use ash::vk;
 use ash::vk::Handle;
 use haqengine_core::HandleMap;
@@ -22,7 +22,7 @@ pub struct SwapchainInfo {
     /// The device that created it, used when a present arrives on a queue we can't map.
     pub device: Option<Arc<DeviceData>>,
     /// Generation resources, when this swapchain generates frames.
-    pub gen: Option<crate::framegen::FrameGen>,
+    pub framegen: Option<crate::framegen::FrameGen>,
     /// Created with the game's present-mode list rewritten to `[FIFO]`; presents must stay FIFO.
     pub fifo_only_modes: bool,
     /// Made without generation, and the log already said a live multiplier waits for recreation.
@@ -137,8 +137,8 @@ impl SwapchainRegistry {
             true
         });
         for info in owned {
-            if let Some(gen) = info.gen.as_ref() {
-                gen.stop_watch();
+            if let Some(framegen) = info.framegen.as_ref() {
+                framegen.stop_watch();
             }
         }
     }
@@ -330,7 +330,7 @@ unsafe fn create_swapchain_inner(
                     images: count,
                     presents: AtomicU64::new(0),
                     device: Some(Arc::clone(&data)),
-                    gen: generate.then(|| {
+                    framegen: generate.then(|| {
                         FrameGen::new(images, ci.image_extent, battery_format, data.quality.is_ok(), mode, plan.map_or(1, |p| p.multiplier))
                     }),
                     fifo_only_modes,
@@ -346,12 +346,12 @@ unsafe fn create_swapchain_inner(
 unsafe fn destroy_swapchain_inner(device: vk::Device, swapchain: vk::SwapchainKHR, allocator: *const vk::AllocationCallbacks) {
     guard("swapchain destroy log", (), || unsafe {
         if let Some(info) = SWAPCHAINS.destroyed(swapchain.as_raw()) {
-            if let (Some(gen), Some(dev)) = (info.gen.as_ref(), info.device.as_ref()) {
-                gen.destroy(dev);
+            if let (Some(framegen), Some(dev)) = (info.framegen.as_ref(), info.device.as_ref()) {
+                framegen.destroy(dev);
             }
-            match info.gen.as_ref() {
-                Some(gen) => {
-                    let (real, generated, skipped) = gen.counts();
+            match info.framegen.as_ref() {
+                Some(framegen) => {
+                    let (real, generated, skipped) = framegen.counts();
                     LOG.log(&format!(
                         "swapchain {} destroyed after {real} real + {generated} generated presents, {skipped} skipped",
                         info.id
@@ -406,11 +406,11 @@ unsafe fn queue_present_inner(queue: vk::Queue, present_info: *const vk::Present
             let pi = &*present_info;
             if crate::framegen::present_shape_ok(pi) {
                 if let Some(info) = SWAPCHAINS.get((*pi.p_swapchains).as_raw()) {
-                    if let Some(gen) = info.gen.as_ref().filter(|g| !g.disabled.load(Ordering::Relaxed)) {
-                        return gen.present(info.id, &data, queue, pi, start);
+                    if let Some(framegen) = info.framegen.as_ref().filter(|g| !g.disabled.load(Ordering::Relaxed)) {
+                        return framegen.present(info.id, &data, queue, pi, start);
                     }
                     let asked = crate::state::live().1.multiplier;
-                    if info.gen.is_none() && asked >= 2 && !info.idle_noted.swap(true, Ordering::Relaxed) {
+                    if info.framegen.is_none() && asked >= 2 && !info.idle_noted.swap(true, Ordering::Relaxed) {
                         LOG.log(&format!(
                             "swapchain {}: multiplier {asked} applies after the game recreates its swapchain (it was made without generation)",
                             info.id
@@ -485,7 +485,7 @@ mod tests {
             images: 3,
             presents: AtomicU64::new(0),
             device: None,
-            gen: None,
+            framegen: None,
             fifo_only_modes: false,
             idle_noted: AtomicBool::new(false),
             measure: None,
@@ -549,7 +549,7 @@ mod tests {
 
     #[test]
     fn create_swapchain_applies_plan() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let load = |name: &CStr| -> *const c_void {
             match name.to_bytes() {
                 b"vkCreateSwapchainKHR" => capture_create as *const c_void,
@@ -558,11 +558,7 @@ mod tests {
             }
         };
         let instance_load = |name: &CStr| -> *const c_void {
-            if name == c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" {
-                all_caps as *const c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" { all_caps as *const c_void } else { std::ptr::null() }
         };
         let families = vec![vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::GRAPHICS, ..Default::default() }];
         let (device, _) =
@@ -587,8 +583,8 @@ mod tests {
         assert_eq!(mode, vk::PresentModeKHR::FIFO);
         assert_eq!(min, 4);
         assert!(usage.contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST));
-        let gen = info.unwrap().gen.as_ref().map(|g| g.images.len());
-        assert_eq!(gen, Some(2));
+        let framegen = info.unwrap().framegen.as_ref().map(|g| g.images.len());
+        assert_eq!(framegen, Some(2));
     }
 
     static FAKE_PRESENTS: AtomicU64 = AtomicU64::new(0);
@@ -602,11 +598,7 @@ mod tests {
     /// dispatch key is not in `DEVICES`.
     fn fake_device_and_stray_queue() -> (Arc<DeviceData>, vk::Queue) {
         let load = |name: &std::ffi::CStr| {
-            if name == c"vkQueuePresentKHR" {
-                fake_present as *const std::ffi::c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkQueuePresentKHR" { fake_present as *const std::ffi::c_void } else { std::ptr::null() }
         };
         let (handle, data) = crate::state::test_support::fake_device(load, vec![]);
         DEVICES.remove(dispatch_key(handle));
@@ -630,7 +622,7 @@ mod tests {
 
     #[test]
     fn create_swapchain_rewrites_present_modes() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let load = |name: &CStr| -> *const c_void {
             match name.to_bytes() {
                 b"vkCreateSwapchainKHR" => capture_create_modes as *const c_void,
@@ -639,11 +631,7 @@ mod tests {
             }
         };
         let instance_load = |name: &CStr| -> *const c_void {
-            if name == c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" {
-                all_caps as *const c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" { all_caps as *const c_void } else { std::ptr::null() }
         };
         let families = vec![vk::QueueFamilyProperties { queue_flags: vk::QueueFlags::GRAPHICS, ..Default::default() }];
         let (device, _) =
@@ -674,7 +662,7 @@ mod tests {
         assert_eq!(list.present_mode_count, 2, "the game's struct must not change");
         assert_eq!(game_modes, [vk::PresentModeKHR::FIFO, vk::PresentModeKHR::IMMEDIATE]);
         let info = info.expect("registered");
-        assert!(info.gen.is_some());
+        assert!(info.framegen.is_some());
         assert!(info.fifo_only_modes);
     }
 
@@ -700,13 +688,9 @@ mod tests {
 
     /// Presents `[IMMEDIATE]` per-present mode info on a swapchain registered with `fifo_only_modes`.
     fn present_with_mode_info(handle: u64, fifo_only_modes: bool) -> Vec<vk::PresentModeKHR> {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let load = |name: &CStr| -> *const c_void {
-            if name == c"vkQueuePresentKHR" {
-                capture_present_modes as *const c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkQueuePresentKHR" { capture_present_modes as *const c_void } else { std::ptr::null() }
         };
         let (device, data) = crate::state::test_support::fake_device(load, vec![]);
         SWAPCHAINS.created(handle, SwapchainInfo { device: Some(data), fifo_only_modes, ..info(handle) });
@@ -737,20 +721,15 @@ mod tests {
 
     #[test]
     fn config_edits_reach_swapchains_that_do_not_generate() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let _serial = MULTIPLIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("haqengine-idle-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let path = dir.join("conf.toml");
         std::fs::write(&path, "[default]\nmultiplier = 1\n").expect("write");
         let before = crate::state::test_support::watch_config(Some(path.clone()));
-        let load = |name: &CStr| -> *const c_void {
-            if name == c"vkQueuePresentKHR" {
-                ok_present as *const c_void
-            } else {
-                std::ptr::null()
-            }
-        };
+        let load =
+            |name: &CStr| -> *const c_void { if name == c"vkQueuePresentKHR" { ok_present as *const c_void } else { std::ptr::null() } };
         let (device, data) = crate::state::test_support::fake_device(load, vec![]);
         let h = 0x5c_b001u64;
         SWAPCHAINS.created(h, SwapchainInfo { device: Some(data), ..info(h) });
@@ -789,17 +768,12 @@ mod tests {
 
     #[test]
     fn measure_mode_passes_through() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let _serial = MULTIPLIER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::state::set_test_measure(Some(true));
         assert_eq!(multiplier(), 1, "measuring never generates");
-        let load = |name: &CStr| -> *const c_void {
-            if name == c"vkQueuePresentKHR" {
-                ok_present as *const c_void
-            } else {
-                std::ptr::null()
-            }
-        };
+        let load =
+            |name: &CStr| -> *const c_void { if name == c"vkQueuePresentKHR" { ok_present as *const c_void } else { std::ptr::null() } };
         let (device, data) = crate::state::test_support::fake_device(load, vec![]);
         let h = 0x5c_c001u64;
         SWAPCHAINS.created(
@@ -828,10 +802,10 @@ mod tests {
     }
 
     fn watched_gen() -> FrameGen {
-        let gen = FrameGen::new(Vec::new(), vk::Extent2D { width: 64, height: 64 }, None, false, Mode::Copy, 2);
-        gen.state.lock().unwrap().watch =
+        let framegen = FrameGen::new(Vec::new(), vk::Extent2D { width: 64, height: 64 }, None, false, Mode::Copy, 2);
+        framegen.state.lock().unwrap().watch =
             crate::present_watch::PresentWatch::start(vk::Device::from_raw(9), vk::SwapchainKHR::from_raw(9), never_shown);
-        gen
+        framegen
     }
 
     #[test]
@@ -839,10 +813,10 @@ mod tests {
         let (dev_a, a) = crate::state::test_support::fake_device(|_| std::ptr::null(), vec![]);
         let (dev_b, b) = crate::state::test_support::fake_device(|_| std::ptr::null(), vec![]);
         let (sa, sb) = (0x5c_a001u64, 0x5c_a002u64);
-        SWAPCHAINS.created(sa, SwapchainInfo { device: Some(Arc::clone(&a)), gen: Some(watched_gen()), ..info(sa) });
-        SWAPCHAINS.created(sb, SwapchainInfo { device: Some(Arc::clone(&b)), gen: Some(watched_gen()), ..info(sb) });
+        SWAPCHAINS.created(sa, SwapchainInfo { device: Some(Arc::clone(&a)), framegen: Some(watched_gen()), ..info(sa) });
+        SWAPCHAINS.created(sb, SwapchainInfo { device: Some(Arc::clone(&b)), framegen: Some(watched_gen()), ..info(sb) });
         SWAPCHAINS.stop_watches_for(&a);
-        let watching = |h: u64| SWAPCHAINS.get(h).unwrap().gen.as_ref().unwrap().state.lock().unwrap().watch.is_some();
+        let watching = |h: u64| SWAPCHAINS.get(h).unwrap().framegen.as_ref().unwrap().state.lock().unwrap().watch.is_some();
         assert!(!watching(sa), "the destroyed device's watcher is stopped");
         assert!(watching(sb), "other devices keep theirs");
         SWAPCHAINS.destroyed(sa);
@@ -877,13 +851,9 @@ mod tests {
 
     #[test]
     fn present_mode_info_rewrites_only_fifo_only_swapchains() {
-        use std::ffi::{c_void, CStr};
+        use std::ffi::{CStr, c_void};
         let load = |name: &CStr| -> *const c_void {
-            if name == c"vkQueuePresentKHR" {
-                capture_present_modes as *const c_void
-            } else {
-                std::ptr::null()
-            }
+            if name == c"vkQueuePresentKHR" { capture_present_modes as *const c_void } else { std::ptr::null() }
         };
         let (device, data) = crate::state::test_support::fake_device(load, vec![]);
         let (a, b) = (0x5c_7001u64, 0x5c_7002u64);
