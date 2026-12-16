@@ -13,6 +13,7 @@ use ash::vk::Handle;
 use haqengine_core::cadence::Ladder;
 use haqengine_core::frame_cap::FrameCap;
 use haqengine_core::frame_change::{ChangeCounts, StillBuckets, StillDetector, is_cut};
+use haqengine_core::glitch::{GlitchWindow, SnapshotGate};
 use haqengine_core::load_cap::{LoadCap, RateMeter};
 use haqengine_core::pacing::pace_target;
 use haqengine_core::{FrameStats, MAX_GENERATED, Mode, PackedFormat, should_log};
@@ -109,6 +110,12 @@ pub struct GenState {
     pub window_still: u64,
     /// How still each frame was since the last log line.
     pub window_buckets: StillBuckets,
+    /// Glitch shares since the last log line (snapshots on only).
+    pub window_glitches: GlitchWindow,
+    /// Decides when a glitch count takes a snapshot by itself.
+    pub gate: SnapshotGate,
+    /// An automatic snapshot to take at the next battery frame: number, glitch pixels, pixels.
+    pub auto_snapshot: Option<(u32, u32, u32)>,
     /// The engine this swapchain runs now (changes with a live config edit).
     pub mode: Mode,
     /// Frames per real frame now: the live setting, at most the swapchain's `multiplier`.
@@ -212,6 +219,9 @@ impl FrameGen {
                 window_cuts: 0,
                 window_still: 0,
                 window_buckets: StillBuckets::default(),
+                window_glitches: GlitchWindow::default(),
+                gate: SnapshotGate::new(),
+                auto_snapshot: None,
                 mode: engine_mode(mode, battery_format.is_some(), quality_ok),
                 live_multiplier: multiplier,
                 seen_generation: crate::state::live().0,
@@ -643,6 +653,14 @@ impl FrameGen {
             }
         }
         if recorded == Recorded::Battery {
+            if let (Some(dir), Some((n, g, pixels))) = (DUMP_DIR.as_ref(), st.auto_snapshot.take()) {
+                if let (Some(b), Some(ready)) = (st.battery.as_ref(), st.ready.as_ref()) {
+                    let path = auto_snapshot_dir(dir, n);
+                    let r = b.dump(device, ready.pool, queue, &path);
+                    let share = g as f32 * 100.0 / pixels.max(1) as f32;
+                    LOG.log(&format!("auto snapshot {n}: glitches {g} ({share:.2}%) to {}: {r:?}", path.display()));
+                }
+            }
             if let Some(dir) = DUMP_DIR.as_ref().filter(|_| st.stats.generated % DUMP_CHECK_EVERY == 0) {
                 let trigger = dir.join("now");
                 if trigger.exists() {
@@ -710,6 +728,13 @@ impl FrameGen {
                 st.window_cuts += 1;
             }
             st.window_buckets.add(&c);
+            if let Some(g) = battery.glitches(slot_index) {
+                st.window_glitches.add(g, c.pixels);
+                let now_ms = START.elapsed().as_millis() as u64;
+                if let Some(n) = st.gate.offer(g, c.pixels, now_ms) {
+                    st.auto_snapshot = Some((n, g, c.pixels));
+                }
+            }
         }
         let Some(ready) = st.ready.as_ref() else { return false };
         let slots = ready.slots.iter().enumerate().map(|(i, s)| {
@@ -1085,7 +1110,7 @@ fn note_queued(st: &mut GenState, r: vk::Result, present_id: u64, real_start: Op
 /// Updates counters and timing windows after one real present, logging every 10 seconds.
 fn record(st: &mut GenState, id: u64, start: Instant, generated: u64, skipped: bool) {
     let now = Instant::now();
-    let GenState { stats: s, quality: q, battery: bat, window_cuts, window_still, window_buckets, watch, .. } = st;
+    let GenState { stats: s, quality: q, battery: bat, window_cuts, window_still, window_buckets, window_glitches, watch, .. } = st;
     s.real += 1;
     s.generated += generated;
     s.window_real += 1;
@@ -1111,10 +1136,11 @@ fn record(st: &mut GenState, id: u64, start: Instant, generated: u64, skipped: b
                 .map(|c| format!(", quality cuts {} copies {} restarts {}", c.cuts, c.copies, c.restarts))
                 .unwrap_or_default();
             let quality = if bat.is_some() {
-                let c = change_suffix(*window_cuts, *window_still, window_buckets);
+                let c = change_suffix(*window_cuts, *window_still, window_buckets, DUMP_DIR.is_some().then_some(&*window_glitches));
                 *window_cuts = 0;
                 *window_still = 0;
                 window_buckets.clear();
+                window_glitches.clear();
                 quality + &c
             } else {
                 quality
@@ -1201,9 +1227,15 @@ pub fn out_fps(real_fps: f32, real: u64, generated: u64) -> f32 {
     if real == 0 { real_fps } else { real_fps * (real + generated) as f32 / real as f32 }
 }
 
-/// The log line's change fields.
-pub fn change_suffix(cuts: u64, still: u64, buckets: &StillBuckets) -> String {
-    format!(", cuts {cuts}, still {still}, {buckets}")
+/// The log line's change fields, with the glitch shares when snapshots are on.
+pub fn change_suffix(cuts: u64, still: u64, buckets: &StillBuckets, glitches: Option<&GlitchWindow>) -> String {
+    let glitches = glitches.map(|g| g.to_string()).unwrap_or_default();
+    format!(", cuts {cuts}, still {still}, {buckets}{glitches}")
+}
+
+/// The folder of automatic snapshot `n` inside the snapshot folder `dir`.
+pub fn auto_snapshot_dir(dir: &std::path::Path, n: u32) -> std::path::PathBuf {
+    dir.join(format!("auto-{n:03}"))
 }
 
 /// Frames per real frame a swapchain created for `created` runs when the live setting is `live`.
@@ -1350,8 +1382,19 @@ mod tests {
     fn log_line_shows_cuts_and_still() {
         let mut b = StillBuckets::default();
         b.add(&ChangeCounts { disagree: 0, still: 90, pixels: 100 });
-        assert_eq!(change_suffix(3, 41, &b), ", cuts 3, still 41, still% <50 0, <75 0, <85 0, <99.5 1, rest 0");
-        assert_eq!(change_suffix(0, 0, &StillBuckets::default()), ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0");
+        assert_eq!(change_suffix(3, 41, &b, None), ", cuts 3, still 41, still% <50 0, <75 0, <85 0, <99.5 1, rest 0");
+        assert_eq!(change_suffix(0, 0, &StillBuckets::default(), None), ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0");
+        let mut g = GlitchWindow::default();
+        g.add(310, 100_000);
+        assert_eq!(
+            change_suffix(0, 0, &StillBuckets::default(), Some(&g)),
+            ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0, glitch max 0.31%, over 1"
+        );
+    }
+
+    #[test]
+    fn auto_snapshot_dir_is_numbered() {
+        assert_eq!(auto_snapshot_dir(std::path::Path::new("/d"), 7), std::path::PathBuf::from("/d/auto-007"));
     }
 
     #[test]
