@@ -13,7 +13,7 @@ use ash::vk::Handle;
 use haqengine_core::cadence::Ladder;
 use haqengine_core::frame_cap::FrameCap;
 use haqengine_core::frame_change::{ChangeCounts, StillBuckets, StillDetector, is_cut};
-use haqengine_core::glitch::{GlitchWindow, SnapshotGate};
+use haqengine_core::glitch::{Capture, CaptureStep, GlitchWindow, SnapshotGate};
 use haqengine_core::load_cap::{LoadCap, RateMeter};
 use haqengine_core::pacing::pace_target;
 use haqengine_core::{FrameStats, MAX_GENERATED, Mode, PackedFormat, should_log};
@@ -114,8 +114,8 @@ pub struct GenState {
     pub window_glitches: GlitchWindow,
     /// Decides when a glitch count takes a snapshot by itself.
     pub gate: SnapshotGate,
-    /// An automatic snapshot to take at the next battery frame: number, glitch pixels, pixels.
-    pub auto_snapshot: Option<(u32, u32, u32)>,
+    /// An automatic snapshot waiting for a frame that itself glitches.
+    pub capture: Option<Capture>,
     /// The engine this swapchain runs now (changes with a live config edit).
     pub mode: Mode,
     /// Frames per real frame now: the live setting, at most the swapchain's `multiplier`.
@@ -221,7 +221,7 @@ impl FrameGen {
                 window_buckets: StillBuckets::default(),
                 window_glitches: GlitchWindow::default(),
                 gate: SnapshotGate::new(),
-                auto_snapshot: None,
+                capture: None,
                 mode: engine_mode(mode, battery_format.is_some(), quality_ok),
                 live_multiplier: multiplier,
                 seen_generation: crate::state::live().0,
@@ -653,12 +653,29 @@ impl FrameGen {
             }
         }
         if recorded == Recorded::Battery {
-            if let (Some(dir), Some((n, g, pixels))) = (DUMP_DIR.as_ref(), st.auto_snapshot.take()) {
-                if let (Some(b), Some(ready)) = (st.battery.as_ref(), st.ready.as_ref()) {
-                    let path = auto_snapshot_dir(dir, n);
-                    let r = b.dump(device, ready.pool, queue, &path);
-                    let share = g as f32 * 100.0 / pixels.max(1) as f32;
-                    LOG.log(&format!("auto snapshot {n}: glitches {g} ({share:.2}%) to {}: {r:?}", path.display()));
+            if let (Some(dir), true) = (DUMP_DIR.as_ref(), st.capture.is_some()) {
+                let seen = match st.battery.as_ref() {
+                    Some(b) if d.wait_for_fences(&[slot.fence], true, 2_000_000_000).is_ok() => {
+                        b.counts(slot_index).map(|c| (b.glitches(slot_index), c.pixels))
+                    }
+                    _ => None,
+                };
+                let (g, pixels) = seen.unwrap_or((None, 0));
+                match st.capture.as_mut().map(|c| c.frame(g, pixels)) {
+                    Some(CaptureStep::Take(n)) => {
+                        st.capture = None;
+                        if let (Some(b), Some(ready)) = (st.battery.as_ref(), st.ready.as_ref()) {
+                            let path = auto_snapshot_dir(dir, n);
+                            let r = b.dump(device, ready.pool, queue, &path);
+                            let (g, share) = (g.unwrap_or(0), g.unwrap_or(0) as f32 * 100.0 / pixels.max(1) as f32);
+                            LOG.log(&format!("auto snapshot {n}: glitches {g} ({share:.2}%) to {}: {r:?}", path.display()));
+                        }
+                    }
+                    Some(CaptureStep::GiveUp(n)) => {
+                        st.capture = None;
+                        LOG.log(&format!("auto snapshot {n}: the glitch was gone before a frame could be saved"));
+                    }
+                    _ => {}
                 }
             }
             if let Some(dir) = DUMP_DIR.as_ref().filter(|_| st.stats.generated % DUMP_CHECK_EVERY == 0) {
@@ -722,17 +739,19 @@ impl FrameGen {
         if st.mode != Mode::Battery {
             return false;
         }
+        let glitches = st.battery.as_mut().and_then(|b| b.take_glitches(slot_index));
         let Some(battery) = st.battery.as_ref() else { return false };
         if let Some(c) = battery.counts(slot_index) {
             if is_cut(&c) {
                 st.window_cuts += 1;
             }
             st.window_buckets.add(&c);
-            if let Some(g) = battery.glitches(slot_index) {
+            if let Some(g) = glitches {
                 st.window_glitches.add(g, c.pixels);
-                let now_ms = START.elapsed().as_millis() as u64;
-                if let Some(n) = st.gate.offer(g, c.pixels, now_ms) {
-                    st.auto_snapshot = Some((n, g, c.pixels));
+                if st.capture.is_none() {
+                    if let Some(n) = st.gate.offer(g, c.pixels, START.elapsed().as_millis() as u64) {
+                        st.capture = Some(Capture::new(n));
+                    }
                 }
             }
         }

@@ -57,6 +57,11 @@ pub enum BatteryStep {
     CopyAndPrime,
 }
 
+/// Whether `slot` holds a value not read yet, marking it read.
+fn take_flag(flags: &mut [bool], slot: usize) -> bool {
+    flags.get_mut(slot).is_some_and(|f| std::mem::replace(f, false))
+}
+
 /// Whether a frame recorded at `step` runs the glitch count: only when it interpolates and
 /// snapshots are on.
 pub fn glitch_pass_runs(step: BatteryStep, check: bool) -> bool {
@@ -453,13 +458,19 @@ impl BatteryResources {
     }
 
     /// The glitch count of the frame last recorded in `slot`, once that slot's fence has signalled;
-    /// `None` when that frame did not run the count.
+    /// `None` when that frame did not run the count or the count was taken.
     pub fn glitches(&self, slot: usize) -> Option<u32> {
         let valid = self.readback_valid.get(slot).copied().unwrap_or(false) && self.glitch_valid.get(slot).copied().unwrap_or(false);
         if !valid || self.mapped.0.is_null() {
             return None;
         }
         Some(unsafe { *(self.mapped.0.add(slot * READBACK_STRIDE + 8) as *const u32) })
+    }
+
+    /// Like [`Self::glitches`], but each frame's count is returned only once.
+    pub fn take_glitches(&mut self, slot: usize) -> Option<u32> {
+        let g = self.glitches(slot)?;
+        take_flag(&mut self.glitch_valid, slot).then_some(g)
     }
 
     unsafe fn write_sets(&self, d: &ash::Device) {
@@ -615,7 +626,9 @@ impl BatteryResources {
             }
             stamp(2);
             memory_barrier(d, cmd, S::COMPUTE_SHADER, S::TRANSFER);
-            for image in [COUNTERS, TILES, GLITCHES] {
+            let check = glitch_pass_runs(step, check_glitches);
+            let cleared: &[usize] = if check { &[COUNTERS, TILES, GLITCHES] } else { &[COUNTERS, TILES] };
+            for &image in cleared {
                 d.cmd_clear_color_image(
                     cmd,
                     self.images[image].image,
@@ -655,7 +668,6 @@ impl BatteryResources {
                 dispatch(d, cmd, &p.fixup, set, fix.as_flattened(), groups(w, h));
             }
             stamp(4);
-            let check = glitch_pass_runs(step, check_glitches);
             if check {
                 memory_barrier(d, cmd, S::COMPUTE_SHADER, S::COMPUTE_SHADER);
                 dispatch(
@@ -829,6 +841,15 @@ impl BatteryResources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glitch_value_is_read_once() {
+        let mut flags = vec![false, true];
+        assert!(take_flag(&mut flags, 1));
+        assert!(!take_flag(&mut flags, 1));
+        assert!(!take_flag(&mut flags, 0));
+        assert!(!take_flag(&mut flags, 5));
+    }
 
     #[test]
     fn glitch_pass_only_when_snapshots_on() {

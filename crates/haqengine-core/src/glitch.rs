@@ -37,6 +37,11 @@ pub fn count_glitches(f: PackedFormat, prev: &Image<u32>, cur: &Image<u32>, out:
     pixels.filter(|&((&p, &c), &o)| is_glitch(f, p, c, o)).count() as u32
 }
 
+/// More than `SNAPSHOT_FRACTION` of the pixels glitch.
+pub fn is_spike(glitches: u32, pixels: u32) -> bool {
+    pixels > 0 && glitches as f32 > SNAPSHOT_FRACTION * pixels as f32
+}
+
 /// Decides when a glitch count is worth an automatic snapshot.
 #[derive(Debug, Default)]
 pub struct SnapshotGate {
@@ -51,7 +56,7 @@ impl SnapshotGate {
 
     /// The 1-based number of the snapshot to take for this count, or `None`.
     pub fn offer(&mut self, glitches: u32, pixels: u32, now_ms: u64) -> Option<u32> {
-        let spike = pixels > 0 && glitches as f32 > SNAPSHOT_FRACTION * pixels as f32;
+        let spike = is_spike(glitches, pixels);
         let rested = self.last_ms.is_none_or(|last| now_ms.saturating_sub(last) >= SNAPSHOT_GAP_MS);
         if !spike || !rested || self.taken >= MAX_AUTO_SNAPSHOTS {
             return None;
@@ -59,6 +64,42 @@ impl SnapshotGate {
         self.last_ms = Some(now_ms);
         self.taken += 1;
         Some(self.taken)
+    }
+}
+
+/// Frames an armed capture waits for one that still glitches.
+pub const CAPTURE_TRIES: u32 = 8;
+
+/// What to do with the frame just submitted while a capture is armed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureStep {
+    /// Save this frame as snapshot `n`.
+    Take(u32),
+    Wait,
+    /// The glitch is gone; snapshot `n` is not taken.
+    GiveUp(u32),
+}
+
+/// A snapshot the gate asked for, waiting for a frame that itself glitches, so the saved frames
+/// are the ones that were counted.
+#[derive(Debug)]
+pub struct Capture {
+    number: u32,
+    tries_left: u32,
+}
+
+impl Capture {
+    pub fn new(number: u32) -> Self {
+        Capture { number, tries_left: CAPTURE_TRIES }
+    }
+
+    /// `glitches` is the count of the frame just submitted, `None` when it did not run the count.
+    pub fn frame(&mut self, glitches: Option<u32>, pixels: u32) -> CaptureStep {
+        if glitches.is_some_and(|g| is_spike(g, pixels)) {
+            return CaptureStep::Take(self.number);
+        }
+        self.tries_left = self.tries_left.saturating_sub(1);
+        if self.tries_left == 0 { CaptureStep::GiveUp(self.number) } else { CaptureStep::Wait }
     }
 }
 
@@ -76,7 +117,7 @@ impl GlitchWindow {
         }
         let share = glitches as f32 / pixels as f32;
         self.max_share = self.max_share.max(share);
-        if share > SNAPSHOT_FRACTION {
+        if is_spike(glitches, pixels) {
             self.over += 1;
         }
     }
@@ -157,6 +198,23 @@ mod tests {
         let taken: Vec<Option<u32>> = (0..25u64).map(|i| g.offer(5000, 1_000_000, i * SNAPSHOT_GAP_MS)).collect();
         let want: Vec<Option<u32>> = (1..=20).map(Some).chain(std::iter::repeat_n(None, 5)).collect();
         assert_eq!(taken, want);
+    }
+
+    #[test]
+    fn capture_takes_the_first_frame_that_still_glitches() {
+        let mut c = Capture::new(3);
+        assert_eq!(c.frame(None, 1_000_000), CaptureStep::Wait);
+        assert_eq!(c.frame(Some(100), 1_000_000), CaptureStep::Wait);
+        assert_eq!(c.frame(Some(2001), 1_000_000), CaptureStep::Take(3));
+    }
+
+    #[test]
+    fn capture_gives_up_when_the_glitch_is_gone() {
+        let mut c = Capture::new(4);
+        for _ in 1..CAPTURE_TRIES {
+            assert_eq!(c.frame(Some(0), 1_000_000), CaptureStep::Wait);
+        }
+        assert_eq!(c.frame(Some(0), 1_000_000), CaptureStep::GiveUp(4));
     }
 
     #[test]
