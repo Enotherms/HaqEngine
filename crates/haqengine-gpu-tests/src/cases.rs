@@ -1463,23 +1463,26 @@ fn battery_counts_case(gpu: &Gpu) -> Result<CaseResult, String> {
 }
 
 fn run_glitch_count(gpu: &Gpu, f: PackedFormat, prev: &Image<u32>, cur: &Image<u32>, out: &Image<u32>) -> Result<(u32, f64), String> {
-    let images = [gpu.upload_u32(prev)?, gpu.upload_u32(cur)?, gpu.upload_u32(out)?];
-    let counter = gpu.create_storage_image(vk::Format::R32_UINT, 1, 1)?;
+    let mut images: Vec<StorageImage> = Vec::with_capacity(4);
     let result = (|| {
-        gpu.clear_u32(&counter, 0)?;
+        for img in [prev, cur, out] {
+            images.push(gpu.upload_u32(img)?);
+        }
+        images.push(gpu.create_storage_image(vk::Format::R32_UINT, 1, 1)?);
+        let counter = &images[3];
+        gpu.clear_u32(counter, 0)?;
         let push = push_bytes(&[prev.width.to_le_bytes(), prev.height.to_le_bytes(), f.code().to_le_bytes()]);
         let us = gpu.run(
             &haqengine_shaders::GLITCH_COUNT,
-            &[&images[0], &images[1], &images[2], &counter],
+            &[&images[0], &images[1], &images[2], counter],
             &push,
             groups(prev.width, prev.height),
         )?;
-        Ok((gpu.read_u32(&counter)?.data[0], us))
+        Ok((gpu.read_u32(counter)?.data[0], us))
     })();
     for img in images {
         gpu.destroy_image(img);
     }
-    gpu.destroy_image(counter);
     result
 }
 
@@ -1488,15 +1491,17 @@ fn count_report(gpu_count: u32, cpu_count: u32, allowed: u32) -> CompareReport {
     CompareReport { max_diff: diff as f32, worst: None, over_tolerance: u32::from(diff > allowed) }
 }
 
-/// A static frame whose generated copy has a block moved 12 px (counted) and a block raised by
-/// 20 levels (not counted): the GPU count must match the CPU rule.
+/// A static frame whose generated copy has a block turned to its opposite extreme (counted) and a
+/// block raised by 20 levels (not counted): the GPU count must match the CPU rule.
 fn glitch_count_case(gpu: &Gpu) -> Result<CaseResult, String> {
     let (w, h) = (1281u32, 801u32);
     let frame = noise(w, h, 307);
     let mut out = frame.clone();
     for y in 300..330 {
         for x in 500..540 {
-            out.set(x, y, frame.get(x + 12, y));
+            let p = frame.get(x, y);
+            let bright = (p[0] as u32 * 54 + p[1] as u32 * 183 + p[2] as u32 * 19) >> 8 > 127;
+            out.set(x, y, if bright { [0, 0, 0, p[3]] } else { [255, 255, 255, p[3]] });
         }
     }
     for y in 100..120 {
