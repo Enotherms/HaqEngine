@@ -8,6 +8,7 @@ pub mod frame_cap;
 pub mod frame_change;
 pub mod fsr3_flow;
 pub mod fsr3_interp;
+pub mod glitch;
 pub mod handle_map;
 pub mod image;
 pub mod load_cap;
