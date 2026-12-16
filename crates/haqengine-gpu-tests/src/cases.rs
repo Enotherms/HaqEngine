@@ -1462,6 +1462,80 @@ fn battery_counts_case(gpu: &Gpu) -> Result<CaseResult, String> {
     Ok(CaseResult { report: merge(&reports), gpu_us: 0.0, tolerance: 1.0 })
 }
 
+fn run_glitch_count(gpu: &Gpu, f: PackedFormat, prev: &Image<u32>, cur: &Image<u32>, out: &Image<u32>) -> Result<(u32, f64), String> {
+    let images = [gpu.upload_u32(prev)?, gpu.upload_u32(cur)?, gpu.upload_u32(out)?];
+    let counter = gpu.create_storage_image(vk::Format::R32_UINT, 1, 1)?;
+    let result = (|| {
+        gpu.clear_u32(&counter, 0)?;
+        let push = push_bytes(&[prev.width.to_le_bytes(), prev.height.to_le_bytes(), f.code().to_le_bytes()]);
+        let us = gpu.run(
+            &haqengine_shaders::GLITCH_COUNT,
+            &[&images[0], &images[1], &images[2], &counter],
+            &push,
+            groups(prev.width, prev.height),
+        )?;
+        Ok((gpu.read_u32(&counter)?.data[0], us))
+    })();
+    for img in images {
+        gpu.destroy_image(img);
+    }
+    gpu.destroy_image(counter);
+    result
+}
+
+fn count_report(gpu_count: u32, cpu_count: u32, allowed: u32) -> CompareReport {
+    let diff = gpu_count.abs_diff(cpu_count);
+    CompareReport { max_diff: diff as f32, worst: None, over_tolerance: u32::from(diff > allowed) }
+}
+
+/// A static frame whose generated copy has a block moved 12 px (counted) and a block raised by
+/// 20 levels (not counted): the GPU count must match the CPU rule.
+fn glitch_count_case(gpu: &Gpu) -> Result<CaseResult, String> {
+    let (w, h) = (1281u32, 801u32);
+    let frame = noise(w, h, 307);
+    let mut out = frame.clone();
+    for y in 300..330 {
+        for x in 500..540 {
+            out.set(x, y, frame.get(x + 12, y));
+        }
+    }
+    for y in 100..120 {
+        for x in 100..120 {
+            let p = frame.get(x, y);
+            out.set(x, y, [p[0].saturating_add(20), p[1].saturating_add(20), p[2].saturating_add(20), p[3]]);
+        }
+    }
+    let allowed = w * h / 10000;
+    let mut reports = Vec::new();
+    let mut us = 0.0;
+    for f in [PackedFormat::Rgba8, PackedFormat::Bgra8, PackedFormat::A2b10g10r10] {
+        let (pf, po) = (packed::to_packed(f, &frame), packed::to_packed(f, &out));
+        let cpu = haqengine_core::glitch::count_glitches(f, &pf, &pf, &po);
+        if cpu <= 1000 {
+            return Err(format!("{f:?}: CPU counts only {cpu} glitch pixels"));
+        }
+        let (gpu_count, t) = run_glitch_count(gpu, f, &pf, &pf, &po)?;
+        if gpu_count.abs_diff(cpu) > allowed {
+            return Err(format!("{f:?}: GPU {gpu_count}, CPU {cpu}"));
+        }
+        reports.push(count_report(gpu_count, cpu, allowed));
+        us += t;
+    }
+    Ok(CaseResult { report: merge(&reports), gpu_us: us / 3.0, tolerance: allowed as f32 })
+}
+
+/// The battery output for two equal frames has no glitch pixels.
+fn glitch_still_case(gpu: &Gpu) -> Result<CaseResult, String> {
+    let frame = pan_frames(1280, 800, 12, -8, 1, 309).swap_remove(0);
+    let pair = battery_pair(gpu, BF, &frame, &frame)?;
+    let pf = packed::to_packed(BF, &frame);
+    let (count, us) = run_glitch_count(gpu, BF, &pf, &pf, &pair.new)?;
+    if count != 0 {
+        return Err(format!("{count} glitch pixels on a still frame"));
+    }
+    Ok(CaseResult { report: count_report(count, 0, 0), gpu_us: us, tolerance: 0.0 })
+}
+
 fn battery_cut_case(gpu: &Gpu) -> Result<CaseResult, String> {
     let a = pan_frames(1280, 800, 12, -8, 1, 271).remove(0);
     let b = gradient(1280, 800);
@@ -2062,6 +2136,8 @@ pub fn all_cases(self_test_fail: bool) -> Vec<Case> {
         case("battery blend menu fade", battery_menu_case),
         case("battery blend pipeline total", battery_total_case),
         case("battery counts match CPU", battery_counts_case),
+        case("glitch count matches CPU", glitch_count_case),
+        case("glitch count is zero on a still frame", glitch_still_case),
         case("battery cut takes the new frame", battery_cut_case),
         case("battery 3x outputs match CPU", battery_3x_parity_case),
         case("battery 3x cut takes the new frame in both outputs", battery_3x_cut_case),
@@ -2174,6 +2250,8 @@ mod tests {
             "battery 3x pipeline total",
             "battery cut flash is not a cut",
             "battery still counts on a 1 px pan",
+            "glitch count matches CPU",
+            "glitch count is zero on a still frame",
         ] {
             assert!(names.contains(&required), "missing case {required}");
         }

@@ -332,6 +332,12 @@ pub const BATTERY_BLEND_PACKED: Shader = Shader {
 pub const CUT_FIXUP: Shader =
     Shader { name: "cut_fixup", spirv: include_bytes!(concat!(env!("OUT_DIR"), "/cut_fixup.spv")), local_size: [8, 8] };
 
+/// Glitch pixels (both real frames agree, the generated one does not), for debug snapshots:
+/// bindings 0 = prev `r32ui`, 1 = cur `r32ui`, 2 = generated `r32ui`, 3 = counter `r32ui` 1×1
+/// (added with atomics); push `{ w, h, format }`.
+pub const GLITCH_COUNT: Shader =
+    Shader { name: "glitch_count", spirv: include_bytes!(concat!(env!("OUT_DIR"), "/glitch_count.spv")), local_size: [8, 8] };
+
 /// Every shader HaqEngine ships.
 pub fn all() -> &'static [Shader] {
     &[
@@ -345,6 +351,7 @@ pub fn all() -> &'static [Shader] {
         WARP_BLEND_PACKED,
         BATTERY_BLEND_PACKED,
         CUT_FIXUP,
+        GLITCH_COUNT,
     ]
 }
 
@@ -549,7 +556,8 @@ mod tests {
                 "luma_downsample_packed",
                 "warp_blend_packed",
                 "battery_blend_packed",
-                "cut_fixup"
+                "cut_fixup",
+                "glitch_count"
             ]
         );
     }
