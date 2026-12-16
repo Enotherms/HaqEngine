@@ -826,7 +826,7 @@ impl FrameGen {
         } else {
             match (self.battery_pipelines(st, id, device), st.battery.as_mut()) {
                 (Some(p), Some(b)) => {
-                    let step = b.record(d, cmd, &p, game, spares, slot_index, inner);
+                    let step = b.record(d, cmd, &p, game, spares, slot_index, inner, DUMP_DIR.is_some());
                     if inner.is_some() {
                         mask |= if step == crate::battery::BatteryStep::Interpolate { 0b11_1111 } else { 0b10_0011 };
                     }

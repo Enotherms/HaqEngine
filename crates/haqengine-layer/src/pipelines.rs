@@ -3,8 +3,8 @@
 use ash::vk;
 use haqengine_core::PackedFormat;
 use haqengine_shaders::{
-    BATTERY_BLEND_PACKED, BLOCK_MATCH, BindingKind, CUT_FIXUP, FI_BLEND_PACKED, FLOW_MEDIAN, Fsr3Pass, LUMA_DOWNSAMPLE_PACKED, LUMA_REDUCE,
-    OF_PASSES, Shader,
+    BATTERY_BLEND_PACKED, BLOCK_MATCH, BindingKind, CUT_FIXUP, FI_BLEND_PACKED, FLOW_MEDIAN, Fsr3Pass, GLITCH_COUNT,
+    LUMA_DOWNSAMPLE_PACKED, LUMA_REDUCE, OF_PASSES, Shader,
 };
 
 /// The packed layout of a swapchain format, or `None` when battery mode cannot read it.
@@ -34,6 +34,8 @@ pub struct Pipelines {
     pub median: Pass,
     pub warp: Pass,
     pub fixup: Pass,
+    /// Debug only: counts glitch pixels of the first generated frame.
+    pub glitch: Pass,
 }
 
 fn spirv_words(bytes: &[u8]) -> Vec<u32> {
@@ -98,14 +100,15 @@ impl Pipelines {
     /// # Safety
     /// `d` must be a live device.
     pub unsafe fn create(d: &ash::Device) -> Result<Pipelines, vk::Result> {
-        let mut made: Vec<Pass> = Vec::with_capacity(6);
-        let specs: [(&Shader, u32, u32); 6] = [
+        let mut made: Vec<Pass> = Vec::with_capacity(7);
+        let specs: [(&Shader, u32, u32); 7] = [
             (&LUMA_DOWNSAMPLE_PACKED, 2, 12),
             (&LUMA_REDUCE, 2, 8),
             (&BLOCK_MATCH, 4, 24),
             (&FLOW_MEDIAN, 2, 8),
             (&BATTERY_BLEND_PACKED, 8, 28),
             (&CUT_FIXUP, 5, 24),
+            (&GLITCH_COUNT, 4, 12),
         ];
         for (shader, bindings, push) in specs {
             match create_pass(d, shader, bindings, push) {
@@ -119,14 +122,14 @@ impl Pipelines {
             }
         }
         let mut it = made.into_iter();
-        let mut next = || it.next().expect("six passes were created");
-        Ok(Pipelines { luma: next(), reduce: next(), block_match: next(), median: next(), warp: next(), fixup: next() })
+        let mut next = || it.next().expect("seven passes were created");
+        Ok(Pipelines { luma: next(), reduce: next(), block_match: next(), median: next(), warp: next(), fixup: next(), glitch: next() })
     }
 
     /// # Safety
     /// `d` must be the device the pipelines were created on, idle for these pipelines.
     pub unsafe fn destroy(&self, d: &ash::Device) {
-        for p in [&self.luma, &self.reduce, &self.block_match, &self.median, &self.warp, &self.fixup] {
+        for p in [&self.luma, &self.reduce, &self.block_match, &self.median, &self.warp, &self.fixup, &self.glitch] {
             destroy_pass(d, p);
         }
     }

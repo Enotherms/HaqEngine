@@ -57,6 +57,12 @@ pub enum BatteryStep {
     CopyAndPrime,
 }
 
+/// Whether a frame recorded at `step` runs the glitch count: only when it interpolates and
+/// snapshots are on.
+pub fn glitch_pass_runs(step: BatteryStep, check: bool) -> bool {
+    step == BatteryStep::Interpolate && check
+}
+
 pub fn battery_step(has_prev: bool, extent_changed: bool) -> BatteryStep {
     if has_prev && !extent_changed { BatteryStep::Interpolate } else { BatteryStep::CopyAndPrime }
 }
@@ -69,7 +75,9 @@ const DUMMY: usize = MEDIAN_BASE + LEVELS - 1;
 const COUNTERS: usize = DUMMY + 1;
 /// No-match pixels per 16×16 tile, one band of rows per output (read by the fixup's fallback).
 const TILES: usize = COUNTERS + 1;
-const IMAGE_COUNT: usize = TILES + 1;
+/// Glitch pixels of the first generated frame, 1×1 (debug snapshots only).
+const GLITCHES: usize = TILES + 1;
+const IMAGE_COUNT: usize = GLITCHES + 1;
 /// Outputs after the first live past the fixed images: output `k >= 1` is `IMAGE_COUNT + k - 1`.
 fn out_image(k: usize) -> usize {
     if k == 0 { RAW_OUT } else { IMAGE_COUNT + k - 1 }
@@ -109,11 +117,14 @@ pub struct BatteryResources {
     median_sets: [vk::DescriptorSet; LEVELS - 1],
     warp_sets: [[vk::DescriptorSet; haqengine_core::MAX_GENERATED]; 2],
     fixup_sets: [[vk::DescriptorSet; haqengine_core::MAX_GENERATED]; 2],
+    glitch_sets: [vk::DescriptorSet; 2],
     outputs: usize,
     readback: vk::Buffer,
     readback_memory: vk::DeviceMemory,
     mapped: Mapped,
     readback_valid: Vec<bool>,
+    /// Slots whose last recorded frame ran the glitch count.
+    glitch_valid: Vec<bool>,
     extent: vk::Extent2D,
     format: PackedFormat,
     parity: Parity,
@@ -323,6 +334,7 @@ impl BatteryResources {
             extent.width.div_ceil(tile),
             extent.height.div_ceil(tile) * haqengine_core::MAX_GENERATED as u32,
         ));
+        specs.push((vk::Format::R32_UINT, 1, 1));
         for _ in 1..outputs {
             specs.push((vk::Format::R32_UINT, extent.width, extent.height));
         }
@@ -339,7 +351,7 @@ impl BatteryResources {
             }
         }
         let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(160)];
-        let pool = match d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(32).pool_sizes(&sizes), None) {
+        let pool = match d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(40).pool_sizes(&sizes), None) {
             Ok(p) => p,
             Err(e) => {
                 for img in &images {
@@ -355,9 +367,10 @@ impl BatteryResources {
             let median = allocate(d, pool, &pipelines.median, LEVELS - 1)?;
             let warp = allocate(d, pool, &pipelines.warp, 2 * outputs)?;
             let fixup = allocate(d, pool, &pipelines.fixup, 2 * outputs)?;
-            Ok((luma, reduce, matching, median, warp, fixup))
+            let glitch = allocate(d, pool, &pipelines.glitch, 2)?;
+            Ok((luma, reduce, matching, median, warp, fixup, glitch))
         })();
-        let (luma, reduce, matching, median, warp, fixup) = match sets {
+        let (luma, reduce, matching, median, warp, fixup, glitch) = match sets {
             Ok(s) => s,
             Err(e) => {
                 d.destroy_descriptor_pool(pool, None);
@@ -376,11 +389,13 @@ impl BatteryResources {
             median_sets: [vk::DescriptorSet::null(); LEVELS - 1],
             warp_sets: [[vk::DescriptorSet::null(); haqengine_core::MAX_GENERATED]; 2],
             fixup_sets: [[vk::DescriptorSet::null(); haqengine_core::MAX_GENERATED]; 2],
+            glitch_sets: [glitch[0], glitch[1]],
             outputs,
             readback: vk::Buffer::null(),
             readback_memory: vk::DeviceMemory::null(),
             mapped: Mapped(std::ptr::null_mut()),
             readback_valid: vec![false; slots],
+            glitch_valid: vec![false; slots],
             extent,
             format,
             parity: Parity::new(),
@@ -437,6 +452,16 @@ impl BatteryResources {
         })
     }
 
+    /// The glitch count of the frame last recorded in `slot`, once that slot's fence has signalled;
+    /// `None` when that frame did not run the count.
+    pub fn glitches(&self, slot: usize) -> Option<u32> {
+        let valid = self.readback_valid.get(slot).copied().unwrap_or(false) && self.glitch_valid.get(slot).copied().unwrap_or(false);
+        if !valid || self.mapped.0.is_null() {
+            return None;
+        }
+        Some(unsafe { *(self.mapped.0.add(slot * READBACK_STRIDE + 8) as *const u32) })
+    }
+
     unsafe fn write_sets(&self, d: &ash::Device) {
         let v = |i: usize| self.images[i].view;
         for p in 0..2 {
@@ -454,6 +479,7 @@ impl BatteryResources {
                 write_set(d, self.warp_sets[p][k], &[v(q), v(p), v(FLOW_BASE), out, v(pyr(q, 0)), v(pyr(p, 0)), v(COUNTERS), v(TILES)]);
                 write_set(d, self.fixup_sets[p][k], &[v(COUNTERS), v(p), out, v(q), v(TILES)]);
             }
+            write_set(d, self.glitch_sets[p], &[v(q), v(p), v(out_image(0)), v(GLITCHES)]);
         }
         for l in 1..LEVELS {
             write_set(d, self.median_sets[l - 1], &[v(FLOW_BASE + l), v(MEDIAN_BASE + l - 1)]);
@@ -497,6 +523,7 @@ impl BatteryResources {
         spares: &[vk::Image],
         slot: usize,
         stamps: Option<(vk::QueryPool, u32)>,
+        check_glitches: bool,
     ) -> BatteryStep {
         let stamp = |i: u32| {
             if let Some((pool, base)) = stamps {
@@ -588,7 +615,7 @@ impl BatteryResources {
             }
             stamp(2);
             memory_barrier(d, cmd, S::COMPUTE_SHADER, S::TRANSFER);
-            for image in [COUNTERS, TILES] {
+            for image in [COUNTERS, TILES, GLITCHES] {
                 d.cmd_clear_color_image(
                     cmd,
                     self.images[image].image,
@@ -628,6 +655,18 @@ impl BatteryResources {
                 dispatch(d, cmd, &p.fixup, set, fix.as_flattened(), groups(w, h));
             }
             stamp(4);
+            let check = glitch_pass_runs(step, check_glitches);
+            if check {
+                memory_barrier(d, cmd, S::COMPUTE_SHADER, S::COMPUTE_SHADER);
+                dispatch(
+                    d,
+                    cmd,
+                    &p.glitch,
+                    self.glitch_sets[cur],
+                    &push3(w.to_le_bytes(), h.to_le_bytes(), fmt.to_le_bytes()),
+                    groups(w, h),
+                );
+            }
             memory_barrier(d, cmd, S::COMPUTE_SHADER, S::TRANSFER);
             if slot < self.readback_valid.len() {
                 let region = vk::BufferImageCopy::default()
@@ -635,9 +674,18 @@ impl BatteryResources {
                     .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
                     .image_extent(vk::Extent3D { width: 2, height: 1, depth: 1 });
                 d.cmd_copy_image_to_buffer(cmd, self.images[COUNTERS].image, L::GENERAL, self.readback, &[region]);
+                if check {
+                    let one = region.buffer_offset((slot * READBACK_STRIDE + 8) as u64).image_extent(vk::Extent3D {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    });
+                    d.cmd_copy_image_to_buffer(cmd, self.images[GLITCHES].image, L::GENERAL, self.readback, &[one]);
+                }
                 let to_host = vk::MemoryBarrier::default().src_access_mask(A::TRANSFER_WRITE).dst_access_mask(A::HOST_READ);
                 d.cmd_pipeline_barrier(cmd, S::TRANSFER, S::HOST, vk::DependencyFlags::empty(), &[to_host], &[], &[]);
                 self.readback_valid[slot] = true;
+                self.glitch_valid[slot] = check;
             }
             for (k, &spare) in spares.iter().enumerate() {
                 d.cmd_copy_image(cmd, self.images[out_image(k)].image, L::GENERAL, spare, L::TRANSFER_DST_OPTIMAL, &[full]);
@@ -645,6 +693,7 @@ impl BatteryResources {
         } else {
             if slot < self.readback_valid.len() {
                 self.readback_valid[slot] = false;
+                self.glitch_valid[slot] = false;
             }
             for &spare in spares {
                 d.cmd_copy_image(cmd, game, L::TRANSFER_SRC_OPTIMAL, spare, L::TRANSFER_DST_OPTIMAL, &[full]);
@@ -780,6 +829,18 @@ impl BatteryResources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glitch_pass_only_when_snapshots_on() {
+        assert!(!glitch_pass_runs(BatteryStep::Interpolate, false));
+        assert!(glitch_pass_runs(BatteryStep::Interpolate, true));
+        assert!(!glitch_pass_runs(BatteryStep::CopyAndPrime, true));
+    }
+
+    #[test]
+    fn readback_has_room_for_the_glitch_word() {
+        const { assert!(READBACK_STRIDE >= 12) };
+    }
 
     #[test]
     fn level_sizes_1280x800() {
