@@ -305,9 +305,10 @@ unsafe fn create_swapchain_inner(
                 Some(p) if generate => format!("{engine} {}x", p.multiplier),
                 _ => String::new(),
             };
+            let surface = plan.map(|p| format!(" (surface min {})", p.surface_min)).unwrap_or_default();
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             LOG.log(&format!(
-                "swapchain {id}: {}x{} format {:?} colour {:?} images {count} mode {:?} gen {reason}{engine}{}",
+                "swapchain {id}: {}x{} format {:?} colour {:?} images {count}{surface} mode {:?} gen {reason}{engine}{}",
                 ci.image_extent.width,
                 ci.image_extent.height,
                 ci.image_format,

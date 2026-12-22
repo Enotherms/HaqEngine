@@ -13,6 +13,9 @@ pub struct SwapchainPlan {
     pub min_image_count: u32,
     pub image_usage: vk::ImageUsageFlags,
     pub present_mode: vk::PresentModeKHR,
+    /// The surface's own minimum image count, for the log: a spare acquire is only guaranteed to
+    /// complete while the swapchain has more images than this beyond those already acquired.
+    pub surface_min: u32,
 }
 
 /// Like `plan_swapchain`, also given the modes the game lists in `VkSwapchainPresentModesCreateInfoEXT`
@@ -37,6 +40,7 @@ pub fn plan_swapchain_with(
             min_image_count: ci.min_image_count,
             image_usage: ci.image_usage,
             present_mode: ci.present_mode,
+            surface_min: caps.min_image_count,
         };
     }
     plan_swapchain(ci, caps, multiplier, queue_can_transfer, extra)
@@ -48,6 +52,11 @@ pub const LEAN_MIN_IMAGES: u32 = 3;
 /// Images a swapchain needs to generate at `multiplier` when the game asks for `game_min`: at 2x
 /// no more than the game's own count (at least `LEAN_MIN_IMAGES`), so one fewer frame waits for
 /// the screen; at 3x and 4x one extra image per extra generated frame.
+///
+/// The 2x count does not add the surface's minimum: when the surface asks for 3 itself, the spare
+/// acquire has no forward-progress guarantee and relies on the compositor releasing an image
+/// within `ACQUIRE_TIMEOUT_NS` (it skips that frame otherwise). Measured on the Deck to cut one
+/// refresh of delay with no extra skips; `HAQENGINE_EXTRA_IMAGES=1` restores the extra image.
 pub fn images_for(multiplier: u32, game_min: u32) -> u32 {
     if multiplier <= 2 { game_min.max(LEAN_MIN_IMAGES) } else { game_min + multiplier - 1 }
 }
@@ -81,6 +90,7 @@ pub fn plan_swapchain(
         min_image_count: ci.min_image_count,
         image_usage: ci.image_usage,
         present_mode: ci.present_mode,
+        surface_min: caps.min_image_count,
     };
     if multiplier < 2 {
         return off("multiplier 1");
@@ -113,6 +123,7 @@ pub fn plan_swapchain(
         },
         image_usage: ci.image_usage | copy,
         present_mode: vk::PresentModeKHR::FIFO,
+        surface_min: caps.min_image_count,
     }
 }
 
@@ -232,6 +243,15 @@ mod tests {
         let p = plan_swapchain(&c, &caps(2, all_usage()), 2, true, None);
         assert_unchanged(&p, &c);
         assert_eq!(p.reason, "no room for a spare image");
+    }
+
+    #[test]
+    fn plan_reports_the_surface_minimum() {
+        let mut k = caps(8, all_usage());
+        k.min_image_count = 3;
+        let c = ci(3, vk::PresentModeKHR::FIFO);
+        assert_eq!(plan_swapchain(&c, &k, 2, true, None).surface_min, 3);
+        assert_eq!(plan_swapchain(&c, &k, 1, true, None).surface_min, 3);
     }
 
     #[test]
