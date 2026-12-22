@@ -208,7 +208,8 @@ fn luma8(img: &Image<f32>) -> impl Fn(i64, i64) -> i32 + Copy + '_ {
 /// HaqEngine's blend on Battery's level-0 flow (a 2×2 quad shares its top-left pixel's vector
 /// when that matches well, see `choose_quad`) (half-resolution pixels per 16×16 block) at time
 /// `t`, with its change counts; `t = 0` and `t = 1` return the real frames, and a scene cut
-/// (`is_cut`) returns the current frame, as the GPU's fixup pass does.
+/// (`is_cut`) or a menu-like frame (`menu_like_counts`) returns the current frame, as the GPU's
+/// fixup pass does.
 pub fn battery_blend_reference(
     prev: &Image<Rgba8>,
     cur: &Image<Rgba8>,
@@ -216,6 +217,26 @@ pub fn battery_blend_reference(
     prev_luma: &Image<f32>,
     cur_luma: &Image<f32>,
     t: f32,
+) -> (Image<Rgba8>, ChangeCounts) {
+    battery_blend_reference_with_menu(prev, cur, flow, prev_luma, cur_luma, t, true)
+}
+
+/// Whether the fixup shows the current frame: a scene cut, or (with `menu`) a menu-like frame.
+fn shows_current(counts: &ChangeCounts, flow: &Flow, menu: bool) -> bool {
+    is_cut(counts)
+        || (menu && crate::glitch::menu_like_counts(counts.still, counts.pixels, crate::glitch::big_blocks(flow), flow.width * flow.height))
+}
+
+/// `battery_blend_reference`, with the menu fallback on or off.
+#[allow(clippy::too_many_arguments)]
+pub fn battery_blend_reference_with_menu(
+    prev: &Image<Rgba8>,
+    cur: &Image<Rgba8>,
+    flow: &Flow,
+    prev_luma: &Image<f32>,
+    cur_luma: &Image<f32>,
+    t: f32,
+    menu: bool,
 ) -> (Image<Rgba8>, ChangeCounts) {
     let mut counts = ChangeCounts { pixels: cur.width * cur.height, ..ChangeCounts::default() };
     if t == 0.0 {
@@ -248,7 +269,7 @@ pub fn battery_blend_reference(
             out.set(x, y, c);
         }
     }
-    if is_cut(&counts) {
+    if shows_current(&counts, flow, menu) {
         return (cur.clone(), counts);
     }
     let tiles = tile_counts(|x, y| flags[(y * cur.width + x) as usize], cur.width, cur.height);
@@ -294,6 +315,21 @@ pub fn battery_blend_packed_with_tiles(
     cur_luma: &Image<f32>,
     t: f32,
 ) -> (Image<u32>, ChangeCounts, Image<u32>) {
+    battery_blend_packed_with_tiles_with_menu(f, prev, cur, flow, prev_luma, cur_luma, t, true)
+}
+
+/// `battery_blend_packed_with_tiles`, with the menu fallback on or off.
+#[allow(clippy::too_many_arguments)]
+pub fn battery_blend_packed_with_tiles_with_menu(
+    f: PackedFormat,
+    prev: &Image<u32>,
+    cur: &Image<u32>,
+    flow: &Flow,
+    prev_luma: &Image<f32>,
+    cur_luma: &Image<f32>,
+    t: f32,
+    menu: bool,
+) -> (Image<u32>, ChangeCounts, Image<u32>) {
     use crate::packed::{bilinear_packed, pack};
     let mut counts = ChangeCounts { pixels: cur.width * cur.height, ..ChangeCounts::default() };
     let none = Image::new(cur.width.div_ceil(TILE), cur.height.div_ceil(TILE), 0u32);
@@ -327,7 +363,7 @@ pub fn battery_blend_packed_with_tiles(
         }
     }
     let tiles = tile_counts(|x, y| flags[(y * cur.width + x) as usize], cur.width, cur.height);
-    if is_cut(&counts) {
+    if shows_current(&counts, flow, menu) {
         return (cur.clone(), counts, tiles);
     }
     let nearer = if t < 0.5 { prev } else { cur };
@@ -353,6 +389,41 @@ mod tests {
     use crate::packed::{to_packed, unpack};
     use crate::reference::luma_downsample;
     use crate::{checker, noise, shift};
+
+    /// A static noise background with rows 64..128 of a 256×192 frame scrolled up by 16 px.
+    fn menu_pair() -> (Image<Rgba8>, Image<Rgba8>) {
+        let prev = noise(256, 192, 41);
+        let band = noise(256, 192, 97);
+        let mut a = prev.clone();
+        let mut b = prev.clone();
+        for y in 64..128 {
+            for x in 0..256 {
+                a.set(x, y, band.get(x, y + 16));
+                b.set(x, y, band.get(x, y + 32));
+            }
+        }
+        (a, b)
+    }
+
+    #[test]
+    fn menu_like_frame_shows_the_current_frame() {
+        let (prev, cur) = menu_pair();
+        let (pp, cp) = (crate::flow::pyramid(&prev), crate::flow::pyramid(&cur));
+        let flow = crate::flow::estimate_flow(&pp, &cp);
+        let (on, counts) = battery_blend_reference_with_menu(&prev, &cur, &flow, &pp[0], &cp[0], 0.5, true);
+        assert!(
+            crate::glitch::menu_like_counts(counts.still, counts.pixels, crate::glitch::big_blocks(&flow), flow.width * flow.height),
+            "{counts:?}"
+        );
+        assert_eq!(on.data, cur.data);
+        let (off, _) = battery_blend_reference_with_menu(&prev, &cur, &flow, &pp[0], &cp[0], 0.5, false);
+        assert_ne!(off.data, cur.data);
+        let (default, _) = battery_blend_reference(&prev, &cur, &flow, &pp[0], &cp[0], 0.5);
+        assert_eq!(default.data, on.data);
+        let (f, pk, ck) = (PackedFormat::Bgra8, to_packed(PackedFormat::Bgra8, &prev), to_packed(PackedFormat::Bgra8, &cur));
+        let (packed_on, _, _) = battery_blend_packed_with_tiles_with_menu(f, &pk, &ck, &flow, &pp[0], &cp[0], 0.5, true);
+        assert_eq!(packed_on.data, ck.data);
+    }
 
     fn uniform(width: u32, height: u32, v: [f32; 2]) -> Flow {
         Image::new(width.div_ceil(16), height.div_ceil(16), v)

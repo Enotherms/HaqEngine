@@ -184,6 +184,17 @@ pub fn is_menu_like(still: u32, pixels: u32, big: f32) -> bool {
     pixels > 0 && still as f32 >= MENU_STILL * pixels as f32 && big >= MENU_BIG
 }
 
+/// `is_menu_like` on whole counts, as the GPU decides it: `still` of `pixels` still pixels and
+/// `big` of `blocks` flow blocks moving at least `BIG_MOTION`.
+pub fn menu_like_counts(still: u32, pixels: u32, big: u32, blocks: u32) -> bool {
+    pixels > 0 && blocks > 0 && still as u64 * 10 >= pixels as u64 * 4 && big as u64 * 10 >= blocks as u64
+}
+
+/// Flow blocks that move a lot (`BIG_MOTION`).
+pub fn big_blocks(flow: &crate::flow::Flow) -> u32 {
+    flow.data.iter().filter(|v| v[0].abs() + v[1].abs() >= BIG_MOTION).count() as u32
+}
+
 /// Menu-like frames over one log window, with the frames that were mostly still and the largest
 /// big-motion share among them.
 #[derive(Debug, Default)]
@@ -352,6 +363,31 @@ mod tests {
         let share = big_motion_share(&flow);
         assert!((share - 414.0 / (81.0 * 51.0)).abs() < 1e-6, "{share}");
         assert_eq!(big_motion_share(&[]), 0.0);
+    }
+
+    #[test]
+    fn menu_rule_needs_a_large_moving_part() {
+        assert!(!menu_like_counts(990, 1000, 5, 4000));
+        assert!(menu_like_counts(400, 1000, 400, 4000));
+        assert!(!menu_like_counts(399, 1000, 400, 4000));
+        assert!(!menu_like_counts(400, 1000, 399, 4000));
+    }
+
+    #[test]
+    fn integer_rule_agrees_with_the_share_rule() {
+        for (still, big) in [(608, 862), (679, 898), (8, 2770), (75, 2329), (119, 4), (990, 200)] {
+            assert_eq!(menu_like_counts(still, 1000, big, 4000), is_menu_like(still, 1000, big as f32 / 4000.0), "{still} {big}");
+        }
+    }
+
+    #[test]
+    fn big_blocks_counts_flow_blocks() {
+        let mut flow = crate::flow::Flow::new(9, 5, [0.0, 0.0]);
+        flow.set(0, 0, [8.0, 0.0]);
+        flow.set(1, 0, [4.0, -4.0]);
+        flow.set(2, 0, [7.99, 0.0]);
+        flow.set(8, 4, [0.0, -37.0]);
+        assert_eq!(big_blocks(&flow), 3);
     }
 
     #[test]
