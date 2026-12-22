@@ -221,10 +221,32 @@ pub fn battery_blend_reference(
     battery_blend_reference_with_menu(prev, cur, flow, prev_luma, cur_luma, t, true)
 }
 
+/// Whether the 3×3 half-resolution luma around full-resolution pixel `(x, y)` spans at least
+/// `TEXTURE8` levels.
+fn textured(luma: &impl Fn(i64, i64) -> i32, x: u32, y: u32) -> bool {
+    let (cx, cy) = ((x / 2) as i64, (y / 2) as i64);
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let l = luma(cx + dx, cy + dy);
+            lo = lo.min(l);
+            hi = hi.max(l);
+        }
+    }
+    hi - lo >= crate::glitch::TEXTURE8
+}
+
 /// Whether the fixup shows the current frame: a scene cut, or (with `menu`) a menu-like frame.
 fn shows_current(counts: &ChangeCounts, flow: &Flow, menu: bool) -> bool {
     is_cut(counts)
-        || (menu && crate::glitch::menu_like_counts(counts.still, counts.pixels, crate::glitch::big_blocks(flow), flow.width * flow.height))
+        || (menu
+            && crate::glitch::menu_like_counts(
+                counts.still,
+                counts.textured,
+                counts.pixels,
+                crate::glitch::big_blocks(flow),
+                flow.width * flow.height,
+            ))
 }
 
 /// `battery_blend_reference`, with the menu fallback on or off.
@@ -257,7 +279,10 @@ pub fn battery_blend_reference_with_menu(
             let disagree = cost > DISAGREE8;
             flags[(y * cur.width + x) as usize] = disagree && !edge_scenery(x, y, t, flow, cur.width, cur.height);
             counts.disagree += disagree as u32;
-            counts.still += (cost == 0 && v == [0.0, 0.0]) as u32;
+            if cost == 0 && v == [0.0, 0.0] {
+                counts.still += 1;
+                counts.textured += textured(&luma8(prev_luma), x, y) as u32;
+            }
             let (px, py) = (x as f32, y as f32);
             let a = crate::flow::bilinear(prev, px - t * v[0], py - t * v[1]);
             let b = crate::flow::bilinear(cur, px + (1.0 - t) * v[0], py + (1.0 - t) * v[1]);
@@ -351,7 +376,10 @@ pub fn battery_blend_packed_with_tiles_with_menu(
             let disagree = cost > DISAGREE8;
             flags[(y * cur.width + x) as usize] = disagree && !edge_scenery(x, y, t, flow, cur.width, cur.height);
             counts.disagree += disagree as u32;
-            counts.still += (cost == 0 && v == [0.0, 0.0]) as u32;
+            if cost == 0 && v == [0.0, 0.0] {
+                counts.still += 1;
+                counts.textured += textured(&luma8(prev_luma), x, y) as u32;
+            }
             let (px, py) = (x as f32, y as f32);
             let a = bilinear_packed(f, prev, px - t * v[0], py - t * v[1]);
             let b = bilinear_packed(f, cur, px + (1.0 - t) * v[0], py + (1.0 - t) * v[1]);
@@ -406,13 +434,40 @@ mod tests {
     }
 
     #[test]
+    fn pan_under_flat_sky_keeps_generating() {
+        let ground = noise(272, 192, 53);
+        let at = |dx: u32| {
+            let mut f = Image::new(256, 192, [0u8, 0, 0, 255]);
+            for y in 0..192 {
+                for x in 0..256 {
+                    f.set(x, y, if y < 112 { [90, 130, (200 - y) as u8, 255] } else { ground.get(x + dx, y) });
+                }
+            }
+            f
+        };
+        let (prev, cur) = (at(0), at(16));
+        let (pp, cp) = (crate::flow::pyramid(&prev), crate::flow::pyramid(&cur));
+        let flow = crate::flow::estimate_flow(&pp, &cp);
+        let (out, counts) = battery_blend_reference(&prev, &cur, &flow, &pp[0], &cp[0], 0.5);
+        assert!(counts.still * 10 >= counts.pixels * 4, "the sky counts as still: {counts:?}");
+        assert!(counts.textured * 20 < counts.pixels, "but it is flat: {counts:?}");
+        assert_ne!(out.data, cur.data);
+    }
+
+    #[test]
     fn menu_like_frame_shows_the_current_frame() {
         let (prev, cur) = menu_pair();
         let (pp, cp) = (crate::flow::pyramid(&prev), crate::flow::pyramid(&cur));
         let flow = crate::flow::estimate_flow(&pp, &cp);
         let (on, counts) = battery_blend_reference_with_menu(&prev, &cur, &flow, &pp[0], &cp[0], 0.5, true);
         assert!(
-            crate::glitch::menu_like_counts(counts.still, counts.pixels, crate::glitch::big_blocks(&flow), flow.width * flow.height),
+            crate::glitch::menu_like_counts(
+                counts.still,
+                counts.textured,
+                counts.pixels,
+                crate::glitch::big_blocks(&flow),
+                flow.width * flow.height
+            ),
             "{counts:?}"
         );
         assert_eq!(on.data, cur.data);

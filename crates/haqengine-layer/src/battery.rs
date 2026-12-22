@@ -102,7 +102,10 @@ pub fn outputs_for_multiplier(m: u32) -> usize {
     (m.saturating_sub(1) as usize).clamp(1, haqengine_core::MAX_GENERATED)
 }
 /// Bytes per frame slot of the change-count readback.
-const READBACK_STRIDE: usize = 16;
+const READBACK_STRIDE: usize = 32;
+/// Words per slot: disagreeing pixels, still pixels, glitch pixels, large-motion flow blocks and
+/// textured still pixels, at byte offsets 0, 4, 8, 12 and 16.
+const READBACK_WORDS: usize = 5;
 
 /// The readback's mapping; only touched under the swapchain's state lock.
 struct Mapped(*mut u8);
@@ -448,7 +451,7 @@ impl BatteryResources {
             specs.push((vk::Format::R32G32_SFLOAT, w, h));
         }
         specs.push((vk::Format::R32G32_SFLOAT, 1, 1));
-        specs.push((vk::Format::R32_UINT, 3, haqengine_core::MAX_GENERATED as u32));
+        specs.push((vk::Format::R32_UINT, 4, haqengine_core::MAX_GENERATED as u32));
         let tile = haqengine_core::blend::TILE;
         specs.push((
             vk::Format::R32_UINT,
@@ -576,10 +579,11 @@ impl BatteryResources {
         if !self.readback_valid.get(slot).copied().unwrap_or(false) || self.mapped.0.is_null() {
             return None;
         }
-        let words = unsafe { std::slice::from_raw_parts(self.mapped.0.add(slot * READBACK_STRIDE) as *const u32, 2) };
+        let words = unsafe { std::slice::from_raw_parts(self.mapped.0.add(slot * READBACK_STRIDE) as *const u32, READBACK_WORDS) };
         Some(haqengine_core::frame_change::ChangeCounts {
             disagree: words[0],
             still: words[1],
+            textured: words[4],
             pixels: self.extent.width * self.extent.height,
         })
     }
@@ -595,7 +599,7 @@ impl BatteryResources {
     }
 
     /// The large-motion flow blocks of the frame last recorded in `slot` and the number of blocks,
-    /// once that slot's fence has signalled; `None` before the slot was ever used.
+    /// once that slot's fence has signalled; `None` like `counts`.
     pub fn big(&self, slot: usize) -> Option<(u32, u32)> {
         if !self.readback_valid.get(slot).copied().unwrap_or(false) || self.mapped.0.is_null() {
             return None;
@@ -884,11 +888,11 @@ impl BatteryResources {
                     });
                     d.cmd_copy_image_to_buffer(cmd, self.images[GLITCHES].image, L::GENERAL, self.readback, &[one]);
                 }
-                let big = region
+                let menu_words = region
                     .buffer_offset((slot * READBACK_STRIDE + 12) as u64)
                     .image_offset(vk::Offset3D { x: 2, y: 0, z: 0 })
-                    .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 });
-                d.cmd_copy_image_to_buffer(cmd, self.images[COUNTERS].image, L::GENERAL, self.readback, &[big]);
+                    .image_extent(vk::Extent3D { width: 2, height: 1, depth: 1 });
+                d.cmd_copy_image_to_buffer(cmd, self.images[COUNTERS].image, L::GENERAL, self.readback, &[menu_words]);
                 if let Some(snap) = self.snapshot.as_mut().filter(|s| stages(step, stage, s.state.can_stage(), true)) {
                     let sources = [self.parity.prev(), cur, RAW_OUT, FLOW_BASE];
                     for (&index, &(_, offset, _)) in sources.iter().zip(&snap.layout.parts) {
@@ -1077,8 +1081,9 @@ mod tests {
     }
 
     #[test]
-    fn readback_has_room_for_the_glitch_word() {
-        const { assert!(READBACK_STRIDE >= 12) };
+    fn readback_has_room_for_every_word() {
+        const { assert!(READBACK_STRIDE >= 4 * READBACK_WORDS) };
+        assert_eq!(READBACK_WORDS, 5, "disagree, still, glitches, large-motion blocks, textured still");
     }
 
     #[test]

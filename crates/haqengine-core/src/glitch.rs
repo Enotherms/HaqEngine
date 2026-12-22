@@ -164,30 +164,20 @@ impl Staging {
 
 /// A level-0 flow block moves a lot when `|x| + |y|` reaches this many flow units.
 pub const BIG_MOTION: f32 = 8.0;
-/// Share of still pixels from which a frame looks like a menu.
-pub const MENU_STILL: f32 = 0.40;
-/// Share of blocks with large motion from which a mostly still frame looks like a menu.
-pub const MENU_BIG: f32 = 0.10;
+/// A still pixel is textured when its 3×3 neighbourhood of half-resolution 8-bit luma in the
+/// previous frame spans at least this many levels; flat sky or dark fog does not.
+pub const TEXTURE8: i32 = 4;
 
-/// Share of flow blocks that move a lot (`BIG_MOTION`); 0 for no blocks.
-pub fn big_motion_share(flow: &[[f32; 2]]) -> f32 {
-    if flow.is_empty() {
-        return 0.0;
-    }
-    let big = flow.iter().filter(|v| v[0].abs() + v[1].abs() >= BIG_MOTION).count();
-    big as f32 / flow.len() as f32
-}
-
-/// A frame that is mostly still while a large part of it moves a lot, as a menu with a sliding
-/// panel or a scrolling list.
-pub fn is_menu_like(still: u32, pixels: u32, big: f32) -> bool {
-    pixels > 0 && still as f32 >= MENU_STILL * pixels as f32 && big >= MENU_BIG
-}
-
-/// `is_menu_like` on whole counts, as the GPU decides it: `still` of `pixels` still pixels and
-/// `big` of `blocks` flow blocks moving at least `BIG_MOTION`.
-pub fn menu_like_counts(still: u32, pixels: u32, big: u32, blocks: u32) -> bool {
-    pixels > 0 && blocks > 0 && still as u64 * 10 >= pixels as u64 * 4 && big as u64 * 10 >= blocks as u64
+/// A frame that looks like a menu with a sliding panel or a scrolling list: at least 40% of the
+/// `pixels` still, at least 5% still and textured (so flat sky in a camera pan does not count),
+/// and at least 10% of the `blocks` flow blocks moving `BIG_MOTION` or more. Whole counts, as the
+/// GPU's fixup decides it.
+pub fn menu_like_counts(still: u32, textured: u32, pixels: u32, big: u32, blocks: u32) -> bool {
+    pixels > 0
+        && blocks > 0
+        && still as u64 * 10 >= pixels as u64 * 4
+        && textured as u64 * 20 >= pixels as u64
+        && big as u64 * 10 >= blocks as u64
 }
 
 /// Flow blocks that move a lot (`BIG_MOTION`).
@@ -195,23 +185,25 @@ pub fn big_blocks(flow: &crate::flow::Flow) -> u32 {
     flow.data.iter().filter(|v| v[0].abs() + v[1].abs() >= BIG_MOTION).count() as u32
 }
 
-/// Menu-like frames over one log window, with the frames that were mostly still and the largest
-/// big-motion share among them.
+/// Menu-like frames over one log window, with the frames that were at least 40% still and the
+/// largest textured-still and big-motion shares among them (for tuning, snapshots on only).
 #[derive(Debug, Default)]
 pub struct MenuWindow {
     menu_like: u64,
     still_heavy: u64,
+    textured_max: f32,
     big_max: f32,
 }
 
 impl MenuWindow {
-    pub fn add(&mut self, still: u32, pixels: u32, big: f32) {
-        if pixels == 0 || (still as f32) < MENU_STILL * pixels as f32 {
+    pub fn add(&mut self, still: u32, textured: u32, pixels: u32, big: u32, blocks: u32) {
+        if pixels == 0 || blocks == 0 || (still as u64) * 10 < pixels as u64 * 4 {
             return;
         }
         self.still_heavy += 1;
-        self.big_max = self.big_max.max(big);
-        if is_menu_like(still, pixels, big) {
+        self.textured_max = self.textured_max.max(textured as f32 / pixels as f32);
+        self.big_max = self.big_max.max(big as f32 / blocks as f32);
+        if menu_like_counts(still, textured, pixels, big, blocks) {
             self.menu_like += 1;
         }
     }
@@ -223,7 +215,14 @@ impl MenuWindow {
 
 impl fmt::Display for MenuWindow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, ", menu-like {}, still-heavy {} big max {:.1}%", self.menu_like, self.still_heavy, self.big_max * 100.0)
+        write!(
+            f,
+            ", menu-like {}, still-heavy {} textured max {:.1}% big max {:.1}%",
+            self.menu_like,
+            self.still_heavy,
+            self.textured_max * 100.0,
+            self.big_max * 100.0
+        )
     }
 }
 
@@ -353,31 +352,34 @@ mod tests {
     }
 
     #[test]
-    fn big_motion_share_counts_blocks() {
-        let mut flow = vec![[0.0f32, 0.0]; 81 * 51];
-        for v in flow.iter_mut().take(413) {
-            *v = [0.0, -37.0];
-        }
-        flow[500] = [4.0, -4.0];
-        flow[501] = [3.0, -4.0];
-        let share = big_motion_share(&flow);
-        assert!((share - 414.0 / (81.0 * 51.0)).abs() < 1e-6, "{share}");
-        assert_eq!(big_motion_share(&[]), 0.0);
+    fn menu_rule_needs_texture_still_and_motion() {
+        assert!(menu_like_counts(400, 50, 1000, 400, 4000));
+        assert!(!menu_like_counts(399, 50, 1000, 400, 4000), "too little still");
+        assert!(!menu_like_counts(400, 49, 1000, 400, 4000), "still but flat, like sky in a pan");
+        assert!(!menu_like_counts(400, 50, 1000, 399, 4000), "too little large motion");
+        assert!(!menu_like_counts(990, 900, 1000, 5, 4000), "a still screen with a small effect");
     }
 
     #[test]
-    fn menu_rule_needs_a_large_moving_part() {
-        assert!(!menu_like_counts(990, 1000, 5, 4000));
-        assert!(menu_like_counts(400, 1000, 400, 4000));
-        assert!(!menu_like_counts(399, 1000, 400, 4000));
-        assert!(!menu_like_counts(400, 1000, 399, 4000));
+    fn menu_rule_matches_the_snapshots() {
+        let pct = |v: f32| (v * 10.0).round() as u32;
+        assert!(menu_like_counts(pct(60.8), pct(11.6), 1000, 862, 4000), "settings list");
+        assert!(menu_like_counts(pct(67.9), pct(17.6), 1000, 896, 4000), "main menu");
+        assert!(!menu_like_counts(pct(11.9), pct(9.8), 1000, 4, 4000), "banner");
+        assert!(!menu_like_counts(pct(7.5), pct(1.2), 1000, 2329, 4000), "map");
+        assert!(!menu_like_counts(pct(0.8), pct(0.6), 1000, 2770, 4000), "fight");
+        assert!(!menu_like_counts(450, 0, 1000, 2700, 4000), "pan under flat sky");
     }
 
     #[test]
-    fn integer_rule_agrees_with_the_share_rule() {
-        for (still, big) in [(608, 862), (679, 898), (8, 2770), (75, 2329), (119, 4), (990, 200)] {
-            assert_eq!(menu_like_counts(still, 1000, big, 4000), is_menu_like(still, 1000, big as f32 / 4000.0), "{still} {big}");
-        }
+    fn menu_window_suffix() {
+        let mut w = MenuWindow::default();
+        w.add(608, 116, 1000, 864, 4000);
+        w.add(500, 10, 1000, 200, 4000);
+        w.add(8, 6, 1000, 2800, 4000);
+        assert_eq!(w.to_string(), ", menu-like 1, still-heavy 2 textured max 11.6% big max 21.6%");
+        w.clear();
+        assert_eq!(w.to_string(), ", menu-like 0, still-heavy 0 textured max 0.0% big max 0.0%");
     }
 
     #[test]
@@ -388,27 +390,6 @@ mod tests {
         flow.set(2, 0, [7.99, 0.0]);
         flow.set(8, 4, [0.0, -37.0]);
         assert_eq!(big_blocks(&flow), 3);
-    }
-
-    #[test]
-    fn menu_rule_matches_the_snapshots() {
-        assert!(is_menu_like(608, 1000, 0.2155));
-        assert!(is_menu_like(679, 1000, 0.2245));
-        assert!(!is_menu_like(8, 1000, 0.6925));
-        assert!(!is_menu_like(75, 1000, 0.5822));
-        assert!(!is_menu_like(119, 1000, 0.001));
-        assert!(!is_menu_like(990, 1000, 0.05));
-    }
-
-    #[test]
-    fn menu_window_suffix() {
-        let mut w = MenuWindow::default();
-        w.add(608, 1000, 0.216);
-        w.add(500, 1000, 0.05);
-        w.add(8, 1000, 0.70);
-        assert_eq!(w.to_string(), ", menu-like 1, still-heavy 2 big max 21.6%");
-        w.clear();
-        assert_eq!(w.to_string(), ", menu-like 0, still-heavy 0 big max 0.0%");
     }
 
     #[test]

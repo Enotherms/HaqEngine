@@ -20,6 +20,8 @@ pub const STILL_FRAMES: u32 = 6;
 pub struct ChangeCounts {
     pub disagree: u32,
     pub still: u32,
+    /// Still pixels whose neighbourhood has texture (`glitch::TEXTURE8`), for the menu fallback.
+    pub textured: u32,
     pub pixels: u32,
 }
 
@@ -115,7 +117,7 @@ mod tests {
     use super::*;
 
     fn counts(disagree: u32, still: u32) -> ChangeCounts {
-        ChangeCounts { disagree, still, pixels: 1000 }
+        ChangeCounts { disagree, still, textured: 0, pixels: 1000 }
     }
 
     #[test]
@@ -134,7 +136,7 @@ mod tests {
         for pixels in [1000u32, 1280 * 800, 1283 * 797, 7] {
             let t = cut_threshold_pixels(pixels);
             for d in [t.saturating_sub(1), t, t + 1] {
-                assert_eq!(d > t, is_cut(&ChangeCounts { disagree: d, still: 0, pixels }), "{pixels} {d}");
+                assert_eq!(d > t, is_cut(&ChangeCounts { disagree: d, still: 0, textured: 0, pixels }), "{pixels} {d}");
             }
         }
     }

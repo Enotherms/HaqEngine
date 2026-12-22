@@ -1229,7 +1229,7 @@ fn run_battery_blends(
     if times.is_empty() || times.len() > haqengine_core::MAX_GENERATED {
         return Err(format!("{} blend times", times.len()));
     }
-    let counters = gpu.create_storage_image(vk::Format::R32_UINT, 3, haqengine_core::MAX_GENERATED as u32)?;
+    let counters = gpu.create_storage_image(vk::Format::R32_UINT, 4, haqengine_core::MAX_GENERATED as u32)?;
     let tile = haqengine_core::blend::TILE;
     let tiles = gpu.create_storage_image(
         vk::Format::R32_UINT,
@@ -1287,7 +1287,12 @@ fn run_battery_blends(
         let c = gpu.read_u32(&counters)?;
         let mut outputs = Vec::with_capacity(times.len());
         for (k, dst) in dsts.iter().enumerate() {
-            let counts = haqengine_core::frame_change::ChangeCounts { disagree: c.data[3 * k], still: c.data[3 * k + 1], pixels };
+            let counts = haqengine_core::frame_change::ChangeCounts {
+                disagree: c.data[4 * k],
+                still: c.data[4 * k + 1],
+                textured: c.data[4 * k + 3],
+                pixels,
+            };
             outputs.push((gpu.read_u32(dst)?, counts));
         }
         Ok((outputs, us, gpu.read_u32(&tiles)?))
@@ -1530,7 +1535,7 @@ fn flow_stats_case(gpu: &Gpu) -> Result<CaseResult, String> {
     let mut images: Vec<StorageImage> = Vec::with_capacity(2);
     let result = (|| {
         images.push(gpu.upload_rg32f(&flow)?);
-        images.push(gpu.create_storage_image(vk::Format::R32_UINT, 3, haqengine_core::MAX_GENERATED as u32)?);
+        images.push(gpu.create_storage_image(vk::Format::R32_UINT, 4, haqengine_core::MAX_GENERATED as u32)?);
         gpu.clear_u32(&images[1], 0)?;
         let push = push_bytes(&[fw.to_le_bytes(), fh.to_le_bytes()]);
         let us = gpu.run(&haqengine_shaders::FLOW_STATS, &[&images[0], &images[1]], &push, [(fw * fh).div_ceil(64), 1])?;
@@ -1764,6 +1769,34 @@ fn battery_menu_off_case(gpu: &Gpu) -> Result<CaseResult, String> {
     if differs_from(out, &cp) < 1000 {
         return Err("menu off still shows the new frame".to_string());
     }
+    Ok(CaseResult { report: packed::compare_packed(BF, &expected, out, 1.0), gpu_us: m.blend_us, tolerance: 1.0 })
+}
+
+/// A fast horizontal pan whose top half is flat sky: still enough, but not textured, so it keeps
+/// generating and matches the CPU reference.
+fn battery_sky_pan_case(gpu: &Gpu) -> Result<CaseResult, String> {
+    let ground = noise(1280 + 24, 800, 359);
+    let at = |dx: u32| {
+        let mut f = Image::new(1280, 800, [0u8, 0, 0, 255]);
+        for y in 0..800 {
+            for x in 0..1280 {
+                f.set(x, y, if y < 440 { [90, 130, (230 - y / 2) as u8, 255] } else { ground.get(x + dx, y) });
+            }
+        }
+        f
+    };
+    let (a, b) = (at(0), at(24));
+    let m = battery_multi(gpu, BF, &a, &b, &[0.5], true)?;
+    let (out, counts) = &m.outputs[0];
+    if counts.still * 10 < counts.pixels * 4 || counts.textured * 20 >= counts.pixels {
+        return Err(format!("scene is not a flat-sky pan: {counts:?}"));
+    }
+    let (pp, cp) = (packed::to_packed(BF, &a), packed::to_packed(BF, &b));
+    if differs_from(out, &cp) < 1000 {
+        return Err("the sky pan shows the new frame".to_string());
+    }
+    let (expected, _, _) =
+        haqengine_core::blend::battery_blend_packed_with_tiles_with_menu(BF, &pp, &cp, &m.flow, &m.prev_luma, &m.cur_luma, 0.5, true);
     Ok(CaseResult { report: packed::compare_packed(BF, &expected, out, 1.0), gpu_us: m.blend_us, tolerance: 1.0 })
 }
 
@@ -2261,6 +2294,7 @@ pub fn all_cases(self_test_fail: bool) -> Vec<Case> {
         case("battery menu takes the new frame", battery_menu_fallback_case),
         case("battery menu off keeps the generated frame", battery_menu_off_case),
         case("battery 3x menu takes the new frame in both outputs", battery_3x_menu_case),
+        case("battery sky pan keeps generating", battery_sky_pan_case),
         case("battery 3x rows stay separate", battery_3x_rows_case),
         case("battery 3x pipeline total", battery_3x_total_case),
         case("battery cut flash is not a cut", battery_flash_case),
@@ -2376,6 +2410,7 @@ mod tests {
             "battery menu takes the new frame",
             "battery menu off keeps the generated frame",
             "battery 3x menu takes the new frame in both outputs",
+            "battery sky pan keeps generating",
         ] {
             assert!(names.contains(&required), "missing case {required}");
         }

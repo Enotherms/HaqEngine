@@ -788,11 +788,11 @@ impl FrameGen {
                 st.window_glitches.add(g, c.pixels);
             }
             if let Some((big, blocks)) = battery.big(slot_index) {
-                if crate::state::SETTINGS.menu && !is_cut(&c) && menu_like_counts(c.still, c.pixels, big, blocks) {
+                if crate::state::SETTINGS.menu && !is_cut(&c) && menu_like_counts(c.still, c.textured, c.pixels, big, blocks) {
                     st.window_menu_frames += 1;
                 }
                 if DUMP_DIR.is_some() {
-                    st.window_menu.add(c.still, c.pixels, big as f32 / blocks.max(1) as f32);
+                    st.window_menu.add(c.still, c.textured, c.pixels, big, blocks);
                 }
             }
             if let (Some(dir), Some(cap)) = (DUMP_DIR.as_ref(), st.capture.as_mut()) {
@@ -1496,7 +1496,7 @@ mod tests {
     #[test]
     fn newest_ready_slot_counts() {
         use haqengine_core::frame_change::ChangeCounts;
-        let c = |n: u32| Some(ChangeCounts { disagree: n, still: 0, pixels: 100 });
+        let c = |n: u32| Some(ChangeCounts { disagree: n, still: 0, textured: 0, pixels: 100 });
         let n = |slots: &[(bool, u64, Option<ChangeCounts>)]| newest_ready_counts(slots.iter().copied());
         assert_eq!(n(&[(true, 5, c(1)), (true, 7, c(2)), (false, 9, c(3))]), c(2));
         assert_eq!(n(&[(false, 5, c(1)), (false, 7, c(2))]), None);
@@ -1507,7 +1507,7 @@ mod tests {
     #[test]
     fn log_line_shows_cuts_and_still() {
         let mut b = StillBuckets::default();
-        b.add(&ChangeCounts { disagree: 0, still: 90, pixels: 100 });
+        b.add(&ChangeCounts { disagree: 0, still: 90, textured: 0, pixels: 100 });
         assert_eq!(change_suffix(3, Some(2), 41, &b, None), ", cuts 3, menu 2, still 41, still% <50 0, <75 0, <85 0, <99.5 1, rest 0");
         assert_eq!(
             change_suffix(0, None, 0, &StillBuckets::default(), None),
@@ -1516,10 +1516,10 @@ mod tests {
         let mut g = GlitchWindow::default();
         g.add(310, 100_000);
         let mut m = MenuWindow::default();
-        m.add(608, 1000, 0.25);
+        m.add(608, 116, 1000, 1000, 4000);
         assert_eq!(
             change_suffix(0, Some(0), 0, &StillBuckets::default(), Some((&g, &m))),
-            ", cuts 0, menu 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0, glitch max 0.31%, over 1, menu-like 1, still-heavy 1 big max 25.0%"
+            ", cuts 0, menu 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0, glitch max 0.31%, over 1, menu-like 1, still-heavy 1 textured max 11.6% big max 25.0%"
         );
     }
 

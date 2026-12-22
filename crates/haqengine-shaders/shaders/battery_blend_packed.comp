@@ -26,6 +26,7 @@ const uint DISAGREE8 = 288u;
 const uint NEAR_BEST8 = 96u;
 const uint SHAPE8 = 8u;
 const uint QUAD_TRUST8 = 48u;
+const int TEXTURE8 = 4;
 
 vec4 unpack_pixel(uint w) {
     if (pc.format == 2u) {
@@ -109,6 +110,7 @@ shared int win_cur[6][11][11];
 shared uint group_disagree;
 shared uint group_tile;
 shared uint group_still;
+shared uint group_textured;
 
 uint shape12(int i, ivec2 ca, ivec2 cb) {
     int signed_sum = 0;
@@ -204,6 +206,7 @@ void main() {
         group_disagree = 0u;
         group_tile = 0u;
         group_still = 0u;
+        group_textured = 0u;
     }
     ivec2 own = min(origin / BLOCK, ivec2(int(pc.flow_w) - 1, int(pc.flow_h) - 1));
     ivec2 offsets[5] = ivec2[5](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
@@ -246,6 +249,7 @@ void main() {
         uint disagree = 0u;
         uint tile = 0u;
         uint still = 0u;
+        uint textured = 0u;
         for (int k = 0; k < 4; k++) {
             ivec2 p = q + ivec2(k & 1, k >> 1);
             if (!in_frame(p)) {
@@ -283,6 +287,19 @@ void main() {
             }
             if (best_cost == 0u && best == vec2(0.0)) {
                 still++;
+                ivec2 ca = clamp(ivec2(floor(pp / 2.0)) - base_prev[0], ivec2(1), ivec2(9));
+                int lo = 255;
+                int hi = 0;
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dx = -1; dx <= 1; dx++) {
+                        int l = win_prev[0][ca.y + dy][ca.x + dx];
+                        lo = min(lo, l);
+                        hi = max(hi, l);
+                    }
+                }
+                if (hi - lo >= TEXTURE8) {
+                    textured++;
+                }
             }
         }
         if (disagree > 0u) {
@@ -293,6 +310,9 @@ void main() {
         }
         if (still > 0u) {
             atomicAdd(group_still, still);
+        }
+        if (textured > 0u) {
+            atomicAdd(group_textured, textured);
         }
     }
     barrier();
@@ -306,6 +326,9 @@ void main() {
         }
         if (group_still > 0u) {
             imageAtomicAdd(counters, ivec2(1, int(pc.row)), group_still);
+        }
+        if (group_textured > 0u) {
+            imageAtomicAdd(counters, ivec2(3, int(pc.row)), group_textured);
         }
     }
 }

@@ -89,9 +89,11 @@ bool menu_like() {
     if (pc.menu == 0u || pc.blocks == 0u) {
         return false;
     }
+    uint pixels = pc.w * pc.h;
     uint still = imageLoad(counters, ivec2(1, int(pc.row))).r;
+    uint textured = imageLoad(counters, ivec2(3, int(pc.row))).r;
     uint big = imageLoad(counters, ivec2(2, 0)).r;
-    return still * 10u >= pc.w * pc.h * 4u && big * 10u >= pc.blocks;
+    return still * 10u >= pixels * 4u && textured * 20u >= pixels && big * 10u >= pc.blocks;
 }
 
 void main() {
