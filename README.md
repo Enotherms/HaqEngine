@@ -6,7 +6,7 @@ It is tuned for the Deck's GPU: the default Battery mode costs about 2 ms of GPU
 
 ## Status
 
-Version 0.2.2, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in SteamOS gaming mode with Wuthering Waves, Monster Hunter Wilds and Arknights: Endfield through Proton. Other Vulkan games, including DirectX games running through DXVK or vkd3d-proton, should work but are untested.
+Version 0.2.3, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in SteamOS gaming mode with Wuthering Waves, Monster Hunter Wilds and Arknights: Endfield through Proton. Other Vulkan games, including DirectX games running through DXVK or vkd3d-proton, should work but are untested.
 
 ## Install
 
@@ -21,8 +21,8 @@ Version 0.2.2, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in Ste
 On the Deck, in desktop mode or over SSH:
 
 ```sh
-tar -xzf haqengine-0.2.2-x86_64-linux.tar.gz
-sh haqengine-0.2.2-x86_64-linux/install.sh
+tar -xzf haqengine-0.2.3-x86_64-linux.tar.gz
+sh haqengine-0.2.3-x86_64-linux/install.sh
 ```
 
 This copies `libhaqengine.so` to `~/.local/lib` and writes the layer manifest to `~/.local/share/vulkan/implicit_layer.d/haqengine.json`. Nothing outside your home folder is touched. `uninstall.sh` removes both files.
@@ -60,8 +60,9 @@ If a game cannot hold its cap, lower the cap rather than raising the multiplier.
 | `HAQENGINE_MODE` | `battery`, `quality` (experimental, based on AMD FSR 3 optical flow), `copy` (repeats frames, for testing) | `battery` |
 | `HAQENGINE_PROFILE` | name of a `[game."…"]` section in the config file | matched by process name |
 | `HAQENGINE_PACING` | `0` turns off the layer's present pacing | on |
+| `HAQENGINE_EXTRA_IMAGES` | `0` to `8`: images HaqEngine adds to the game's swapchain. At 2x it adds none when the game already asks for 3 or more, which keeps one fewer frame waiting for the screen; `1` restores the extra image | chosen by HaqEngine |
 | `HAQENGINE_LOG` | a file path, or `off` | `~/.local/state/haqengine/haqengine.log` |
-| `HAQENGINE_TIMING` | `1` logs GPU time per phase | off |
+| `HAQENGINE_TIMING` | `1` logs GPU time per phase and where each present's time goes | off |
 | `HAQENGINE_MEASURE` | `1` measures frame rate without generating | off |
 | `HAQENGINE_CAP` | `10` to `240`: HaqEngine holds the game's real frame rate to this cap; `0` is off | off |
 | `HAQENGINE_CADENCE` | `auto` starts at 2x and steps up to `HAQENGINE_MULTIPLIER` only while the game cannot hold refresh ÷ multiplier; `fixed` always uses the multiplier | `fixed` |
