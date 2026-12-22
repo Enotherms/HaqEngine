@@ -94,8 +94,9 @@ pub struct GenStats {
     pub stages: Box<PresentStages>,
 }
 
-/// Time per present stage, sampled only with `HAQENGINE_TIMING`: the engine cap's hold, the wait
-/// for the frame slot's fence, acquiring the spare images, and queueing all presents.
+/// Time per present stage, sampled only with `HAQENGINE_TIMING`: the engine cap's sleep (frames
+/// under a cap), the wait for the frame slot's fence, acquiring the spare images (generating frames),
+/// and queueing the presents (generating and still frames).
 #[derive(Default)]
 pub struct PresentStages {
     pub held: FrameStats,
@@ -560,11 +561,7 @@ impl FrameGen {
         crate::frame_limits::cadence_step(&mut st, id, start, live, self.multiplier);
         st.rate.frame(start);
         let cap = crate::frame_limits::cap_now(&mut st, id, start, live);
-        let held_from = start;
         let start = crate::frame_limits::hold_to_cap(&mut st, id, cap, start);
-        if crate::state::SETTINGS.timing {
-            st.stats.stages.held.push(micros(start - held_from));
-        }
         if st.live_multiplier < 2 {
             return pass(&mut st, false);
         }
@@ -895,7 +892,11 @@ impl FrameGen {
         let mut real_present = *pi;
         real_present.wait_semaphore_count = 1;
         real_present.p_wait_semaphores = real_wait.as_ptr();
+        let queue_clock = stage_clock();
         let r = next_present(queue, &real_present);
+        if let Some(t) = queue_clock {
+            st.stats.stages.queue.push(micros(t.elapsed()));
+        }
         record(st, id, start, 0, false);
         r
     }

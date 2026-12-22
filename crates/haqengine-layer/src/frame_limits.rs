@@ -109,6 +109,11 @@ pub fn cap_now(st: &mut GenState, id: u64, now: Instant, live: Live) -> u32 {
     combined_cap(live.cap, load)
 }
 
+/// The `held` stage sample: the engine cap's sleep alone, only with timing on and a cap active.
+pub fn held_sample(timing: bool, capped: bool, slept: std::time::Duration) -> Option<u32> {
+    (timing && capped).then(|| slept.as_micros().min(u32::MAX as u128) as u32)
+}
+
 /// Holds this real frame until the engine cap's deadline (`cap_fps` 0 is no cap) and returns when
 /// the rest of the present starts.
 pub fn hold_to_cap(st: &mut GenState, id: u64, cap_fps: u32, start: Instant) -> Instant {
@@ -130,17 +135,34 @@ pub fn hold_to_cap(st: &mut GenState, id: u64, cap_fps: u32, start: Instant) -> 
         _ => {}
     }
     let Some(cap) = st.engine_cap.as_mut() else { return start };
-    let wait = cap.wait(Instant::now());
+    let before = Instant::now();
+    let wait = cap.wait(before);
     if wait.is_zero() {
+        if let Some(us) = held_sample(crate::state::SETTINGS.timing, true, wait) {
+            st.stats.stages.held.push(us);
+        }
         return start;
     }
     std::thread::sleep(wait);
-    Instant::now()
+    let after = Instant::now();
+    if let Some(us) = held_sample(crate::state::SETTINGS.timing, true, after - before) {
+        st.stats.stages.held.push(us);
+    }
+    after
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_counts_only_the_cap_sleep_when_timing() {
+        let ms = std::time::Duration::from_micros;
+        assert_eq!(held_sample(true, true, ms(16_500)), Some(16_500));
+        assert_eq!(held_sample(true, true, ms(0)), Some(0));
+        assert_eq!(held_sample(true, false, ms(0)), None);
+        assert_eq!(held_sample(false, true, ms(16_500)), None);
+    }
 
     #[test]
     fn cadence_refresh_prefers_the_configured_rate() {
