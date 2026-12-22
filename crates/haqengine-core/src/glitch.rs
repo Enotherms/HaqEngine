@@ -112,11 +112,13 @@ pub struct StagingLayout {
     pub size: u64,
 }
 
-/// The staging layout for a `w`×`h` frame with a `flow_w`×`flow_h` level-0 flow, back to back.
+/// The staging layout for a `w`×`h` frame with a `flow_w`×`flow_h` level-0 flow. Each part starts
+/// on a multiple of its texel size (4 bytes packed, 8 bytes flow), as image-to-buffer copies need.
 pub fn staging_layout(w: u32, h: u32, flow_w: u32, flow_h: u32) -> StagingLayout {
     let px = w as u64 * h as u64 * 4;
     let flow = flow_w as u64 * flow_h as u64 * 8;
-    StagingLayout { parts: [("prev", 0, px), ("cur", px, px), ("out", 2 * px, px), ("flow", 3 * px, flow)], size: 3 * px + flow }
+    let flow_at = (3 * px).next_multiple_of(8);
+    StagingLayout { parts: [("prev", 0, px), ("cur", px, px), ("out", 2 * px, px), ("flow", flow_at, flow)], size: flow_at + flow }
 }
 
 /// Who owns the staging buffer: free, holding the frame of one slot until its count is read, or
@@ -154,6 +156,7 @@ impl Staging {
         self.writing = true;
     }
 
+    /// The writer has finished; the buffer is free again.
     pub fn written(&mut self) {
         self.writing = false;
     }
@@ -288,8 +291,20 @@ mod tests {
     fn staging_layout_matches_dump_files() {
         let l = staging_layout(1281, 801, 81, 51);
         let px = 1281 * 801 * 4;
-        assert_eq!(l.parts, [("prev", 0, px), ("cur", px, px), ("out", 2 * px, px), ("flow", 3 * px, 81 * 51 * 8)]);
-        assert_eq!(l.size, 3 * px + 81 * 51 * 8);
+        let flow_at = 3 * px + 4;
+        assert_eq!(l.parts, [("prev", 0, px), ("cur", px, px), ("out", 2 * px, px), ("flow", flow_at, 81 * 51 * 8)]);
+        assert_eq!(l.size, flow_at + 81 * 51 * 8);
+    }
+
+    #[test]
+    fn every_part_starts_on_its_texel_size() {
+        for (w, h) in [(1280, 800), (1281, 801), (1, 1), (3, 5)] {
+            let l = staging_layout(w, h, w.div_ceil(16), h.div_ceil(16));
+            for &(name, offset, _) in &l.parts {
+                let texel = if name == "flow" { 8 } else { 4 };
+                assert_eq!(offset % texel, 0, "{name} at {offset} for {w}x{h}");
+            }
+        }
     }
 
     #[test]

@@ -867,7 +867,8 @@ impl FrameGen {
         } else {
             match (self.battery_pipelines(st, id, device), st.battery.as_mut()) {
                 (Some(p), Some(b)) => {
-                    let step = b.record(d, cmd, &p, game, spares, slot_index, inner, DUMP_DIR.is_some(), st.capture.is_some());
+                    let stage = stages_this_frame(st.capture.is_some(), spares.len());
+                    let step = b.record(d, cmd, &p, game, spares, slot_index, inner, DUMP_DIR.is_some(), stage);
                     if inner.is_some() {
                         mask |= if step == crate::battery::BatteryStep::Interpolate { 0b11_1111 } else { 0b10_0011 };
                     }
@@ -1249,6 +1250,12 @@ pub fn change_suffix(cuts: u64, still: u64, buckets: &StillBuckets, glitches: Op
     format!(", cuts {cuts}, still {still}, {buckets}{glitches}")
 }
 
+/// Whether a frame recorded now is copied for an armed capture: only when it shows generated
+/// frames, so still-screen presents neither stage nor use up a try.
+pub fn stages_this_frame(capture_armed: bool, spares: usize) -> bool {
+    capture_armed && spares > 0
+}
+
 /// The folder of automatic snapshot `n` inside the snapshot folder `dir`.
 pub fn auto_snapshot_dir(dir: &std::path::Path, n: u32) -> std::path::PathBuf {
     dir.join(format!("auto-{n:03}"))
@@ -1406,6 +1413,14 @@ mod tests {
             change_suffix(0, 0, &StillBuckets::default(), Some(&g)),
             ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0, glitch max 0.31%, over 1"
         );
+    }
+
+    #[test]
+    fn only_frames_with_generated_output_are_staged() {
+        assert!(stages_this_frame(true, 1));
+        assert!(stages_this_frame(true, 3));
+        assert!(!stages_this_frame(true, 0));
+        assert!(!stages_this_frame(false, 1));
     }
 
     #[test]
