@@ -338,6 +338,12 @@ pub const CUT_FIXUP: Shader =
 pub const GLITCH_COUNT: Shader =
     Shader { name: "glitch_count", spirv: include_bytes!(concat!(env!("OUT_DIR"), "/glitch_count.spv")), local_size: [8, 8] };
 
+/// Counts level-0 flow blocks that move a lot (`|x| + |y| >= 8` flow units) for the menu fallback:
+/// bindings 0 = flow `rg32f`, 1 = counters `r32ui` (the count is added to texel `(2, 0)`); push
+/// `{ fw, fh }`; one invocation per block, 64 per workgroup.
+pub const FLOW_STATS: Shader =
+    Shader { name: "flow_stats", spirv: include_bytes!(concat!(env!("OUT_DIR"), "/flow_stats.spv")), local_size: [64, 1] };
+
 /// Every shader HaqEngine ships.
 pub fn all() -> &'static [Shader] {
     &[
@@ -352,6 +358,7 @@ pub fn all() -> &'static [Shader] {
         BATTERY_BLEND_PACKED,
         CUT_FIXUP,
         GLITCH_COUNT,
+        FLOW_STATS,
     ]
 }
 
@@ -557,7 +564,8 @@ mod tests {
                 "warp_blend_packed",
                 "battery_blend_packed",
                 "cut_fixup",
-                "glitch_count"
+                "glitch_count",
+                "flow_stats"
             ]
         );
     }

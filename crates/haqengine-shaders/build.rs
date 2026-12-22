@@ -17,6 +17,7 @@ const SHADERS: &[&str] = &[
     "battery_blend_packed",
     "cut_fixup",
     "glitch_count",
+    "flow_stats",
 ];
 
 const FSR3_PASSES: &[(&str, &str, &str)] = &[

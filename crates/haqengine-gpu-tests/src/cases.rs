@@ -1491,6 +1491,41 @@ fn count_report(gpu_count: u32, cpu_count: u32, allowed: u32) -> CompareReport {
     CompareReport { max_diff: diff as f32, worst: None, over_tolerance: u32::from(diff > allowed) }
 }
 
+/// The flow-statistics pass must count exactly the CPU's large-motion blocks, on an odd-sized flow
+/// with entries at and just under the threshold.
+fn flow_stats_case(gpu: &Gpu) -> Result<CaseResult, String> {
+    let (fw, fh) = (81u32, 51u32);
+    let mut flow = Flow::new(fw, fh, [0.0, 0.0]);
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    for v in flow.data.iter_mut() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *v = match state % 6 {
+            0 => [8.0, 0.0],
+            1 => [7.99, 0.0],
+            2 => [-3.0, -37.0],
+            3 => [4.0, -4.0],
+            _ => [0.0, 1.0],
+        };
+    }
+    let want = haqengine_core::glitch::big_blocks(&flow);
+    let mut images: Vec<StorageImage> = Vec::with_capacity(2);
+    let result = (|| {
+        images.push(gpu.upload_rg32f(&flow)?);
+        images.push(gpu.create_storage_image(vk::Format::R32_UINT, 3, haqengine_core::MAX_GENERATED as u32)?);
+        gpu.clear_u32(&images[1], 0)?;
+        let push = push_bytes(&[fw.to_le_bytes(), fh.to_le_bytes()]);
+        let us = gpu.run(&haqengine_shaders::FLOW_STATS, &[&images[0], &images[1]], &push, [(fw * fh).div_ceil(64), 1])?;
+        let got = gpu.read_u32(&images[1])?.get(2, 0);
+        Ok(CaseResult { report: count_report(got, want, 0), gpu_us: us, tolerance: 0.0 })
+    })();
+    for img in images {
+        gpu.destroy_image(img);
+    }
+    result
+}
+
 /// A static frame whose generated copy has a block turned to its opposite extreme (counted) and a
 /// block raised by 20 levels (not counted): the GPU count must match the CPU rule.
 fn glitch_count_case(gpu: &Gpu) -> Result<CaseResult, String> {
@@ -2141,6 +2176,7 @@ pub fn all_cases(self_test_fail: bool) -> Vec<Case> {
         case("battery blend menu fade", battery_menu_case),
         case("battery blend pipeline total", battery_total_case),
         case("battery counts match CPU", battery_counts_case),
+        case("flow stats count big blocks", flow_stats_case),
         case("glitch count matches CPU", glitch_count_case),
         case("glitch count is zero on a still frame", glitch_still_case),
         case("battery cut takes the new frame", battery_cut_case),
@@ -2257,6 +2293,7 @@ mod tests {
             "battery still counts on a 1 px pan",
             "glitch count matches CPU",
             "glitch count is zero on a still frame",
+            "flow stats count big blocks",
         ] {
             assert!(names.contains(&required), "missing case {required}");
         }
