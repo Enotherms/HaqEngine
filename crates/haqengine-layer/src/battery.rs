@@ -6,6 +6,9 @@ use crate::state::DeviceData;
 use ash::vk;
 use haqengine_core::PackedFormat;
 use haqengine_core::flow::{BLOCK, LEVELS, level_radius};
+use haqengine_core::glitch::{Staging, StagingLayout, staging_layout};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Luma pyramid sizes for a frame: half resolution, then halving, rounding up.
 pub fn level_sizes(w: u32, h: u32) -> [(u32, u32); LEVELS] {
@@ -68,6 +71,12 @@ pub fn glitch_pass_runs(step: BatteryStep, check: bool) -> bool {
     step == BatteryStep::Interpolate && check
 }
 
+/// Whether a frame recorded at `step` is copied into the snapshot staging buffer: only an
+/// interpolated frame, while a capture wants one, when the buffer exists and is free.
+pub fn stages(step: BatteryStep, stage: bool, can_stage: bool, has_buffer: bool) -> bool {
+    step == BatteryStep::Interpolate && stage && can_stage && has_buffer
+}
+
 pub fn battery_step(has_prev: bool, extent_changed: bool) -> BatteryStep {
     if has_prev && !extent_changed { BatteryStep::Interpolate } else { BatteryStep::CopyAndPrime }
 }
@@ -98,6 +107,95 @@ const READBACK_STRIDE: usize = 16;
 /// The readback's mapping; only touched under the swapchain's state lock.
 struct Mapped(*mut u8);
 unsafe impl Send for Mapped {}
+
+/// The host-visible buffer an armed capture copies its frames into, and the thread that writes
+/// a kept frame to disk. Exists only when snapshots are on.
+struct SnapshotStaging {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped: Mapped,
+    layout: StagingLayout,
+    state: Staging,
+    writer: Option<std::thread::JoinHandle<()>>,
+    done: Arc<AtomicBool>,
+}
+
+impl SnapshotStaging {
+    /// # Safety
+    /// `d` must be live.
+    unsafe fn create(
+        d: &ash::Device,
+        memory: &vk::PhysicalDeviceMemoryProperties,
+        layout: StagingLayout,
+    ) -> Result<SnapshotStaging, vk::Result> {
+        let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(layout.size).usage(vk::BufferUsageFlags::TRANSFER_DST), None)?;
+        let req = d.get_buffer_memory_requirements(buffer);
+        let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let find = |flags: vk::MemoryPropertyFlags| {
+            (0..memory.memory_type_count)
+                .find(|&i| req.memory_type_bits & (1 << i) != 0 && memory.memory_types[i as usize].property_flags.contains(flags))
+        };
+        let Some(kind) = find(coherent | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| find(coherent)) else {
+            d.destroy_buffer(buffer, None);
+            return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+        };
+        let mem = match d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind), None) {
+            Ok(m) => m,
+            Err(e) => {
+                d.destroy_buffer(buffer, None);
+                return Err(e);
+            }
+        };
+        let mapped = d.bind_buffer_memory(buffer, mem, 0).and_then(|_| d.map_memory(mem, 0, layout.size, vk::MemoryMapFlags::empty()));
+        match mapped {
+            Ok(ptr) => Ok(SnapshotStaging {
+                buffer,
+                memory: mem,
+                mapped: Mapped(ptr as *mut u8),
+                layout,
+                state: Staging::default(),
+                writer: None,
+                done: Arc::new(AtomicBool::new(false)),
+            }),
+            Err(e) => {
+                d.destroy_buffer(buffer, None);
+                d.free_memory(mem, None);
+                Err(e)
+            }
+        }
+    }
+
+    /// Marks the buffer free again once the writer thread has ended.
+    fn poll_writer(&mut self) {
+        if self.done.swap(false, Ordering::AcqRel) {
+            if let Some(w) = self.writer.take() {
+                let _ = w.join();
+            }
+            self.state.written();
+        }
+    }
+
+    /// # Safety
+    /// The GPU must be done with the buffer.
+    unsafe fn destroy(&mut self, d: &ash::Device) {
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
+        }
+        d.unmap_memory(self.memory);
+        d.destroy_buffer(self.buffer, None);
+        d.free_memory(self.memory, None);
+    }
+}
+
+/// Writes one staged frame as `prev.raw`, `cur.raw`, `out.raw`, `flow.raw` and `meta.txt`, the
+/// files [`BatteryResources::dump`] writes.
+fn write_snapshot(dir: &std::path::Path, bytes: &[u8], layout: &StagingLayout, meta: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    for &(name, offset, len) in &layout.parts {
+        std::fs::write(dir.join(format!("{name}.raw")), &bytes[offset as usize..(offset + len) as usize])?;
+    }
+    std::fs::write(dir.join("meta.txt"), meta)
+}
 
 fn pyr(parity: usize, level: usize) -> usize {
     PYR_BASE + parity * LEVELS + level
@@ -135,6 +233,7 @@ pub struct BatteryResources {
     parity: Parity,
     has_prev: bool,
     initialized: bool,
+    snapshot: Option<SnapshotStaging>,
 }
 
 unsafe fn create_image(
@@ -310,6 +409,7 @@ impl BatteryResources {
         format: PackedFormat,
         slots: usize,
         outputs: usize,
+        snapshots: bool,
     ) -> Result<BatteryResources, vk::Result> {
         let outputs = outputs.clamp(1, haqengine_core::MAX_GENERATED);
         let d = &device.device;
@@ -406,6 +506,7 @@ impl BatteryResources {
             parity: Parity::new(),
             has_prev: false,
             initialized: false,
+            snapshot: None,
         };
         for p in 0..2 {
             for l in 1..LEVELS {
@@ -424,6 +525,13 @@ impl BatteryResources {
         if let Err(e) = res.create_readback(d, &memory) {
             res.destroy(d);
             return Err(e);
+        }
+        if snapshots {
+            let layout = staging_layout(extent.width, extent.height, flows[0].0, flows[0].1);
+            match SnapshotStaging::create(d, &memory, layout) {
+                Ok(s) => res.snapshot = Some(s),
+                Err(e) => crate::state::LOG.log(&format!("snapshots: no staging memory ({e:?}), auto snapshots off")),
+            }
         }
         Ok(res)
     }
@@ -467,6 +575,51 @@ impl BatteryResources {
         Some(unsafe { *(self.mapped.0.add(slot * READBACK_STRIDE + 8) as *const u32) })
     }
 
+    /// Whether the staging buffer holds the frame last recorded in `slot`.
+    pub fn staged_slot_is(&mut self, slot: usize) -> bool {
+        self.snapshot.as_mut().is_some_and(|s| {
+            s.poll_writer();
+            s.state.holds(slot)
+        })
+    }
+
+    /// Drops the staged frame so the next armed frame can be staged.
+    pub fn release_staging(&mut self) {
+        if let Some(s) = self.snapshot.as_mut() {
+            s.state.release();
+        }
+    }
+
+    /// Writes the staged frame to `dir` on a thread; the buffer stays busy until it is done.
+    /// Call only after the staged slot's fence has signalled. The thread reads the mapping, which
+    /// stays valid because `destroy` joins the thread before unmapping.
+    pub fn write_staged(&mut self, dir: std::path::PathBuf, n: u32) {
+        let f0 = &self.images[FLOW_BASE];
+        let meta = format!("{} {} {} {} {}\n", self.extent.width, self.extent.height, self.format.code(), f0.width, f0.height);
+        let Some(s) = self.snapshot.as_mut() else { return };
+        s.state.start_writing();
+        s.done.store(false, Ordering::Release);
+        let (addr, layout, done) = (s.mapped.0 as usize, s.layout, Arc::clone(&s.done));
+        let spawned = std::thread::Builder::new().name("haqengine-snapshot".into()).spawn(move || {
+            let start = std::time::Instant::now();
+            let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, layout.size as usize) };
+            let r = write_snapshot(&dir, bytes, &layout, &meta);
+            let ms = start.elapsed().as_millis();
+            match r {
+                Ok(()) => crate::state::LOG.log(&format!("auto snapshot {n}: written in {ms} ms")),
+                Err(e) => crate::state::LOG.log(&format!("auto snapshot {n}: writing failed after {ms} ms: {e}")),
+            }
+            done.store(true, Ordering::Release);
+        });
+        match spawned {
+            Ok(h) => s.writer = Some(h),
+            Err(e) => {
+                crate::state::LOG.log(&format!("auto snapshot {n}: no writer thread: {e}"));
+                s.state.written();
+            }
+        }
+    }
+
     /// Like [`Self::glitches`], but each frame's count is returned only once.
     pub fn take_glitches(&mut self, slot: usize) -> Option<u32> {
         let g = self.glitches(slot)?;
@@ -499,7 +652,10 @@ impl BatteryResources {
 
     /// # Safety
     /// The GPU must be done with these resources.
-    pub unsafe fn destroy(&self, d: &ash::Device) {
+    pub unsafe fn destroy(&mut self, d: &ash::Device) {
+        if let Some(mut s) = self.snapshot.take() {
+            s.destroy(d);
+        }
         if !self.mapped.0.is_null() {
             d.unmap_memory(self.readback_memory);
         }
@@ -535,6 +691,7 @@ impl BatteryResources {
         slot: usize,
         stamps: Option<(vk::QueryPool, u32)>,
         check_glitches: bool,
+        stage: bool,
     ) -> BatteryStep {
         let stamp = |i: u32| {
             if let Some((pool, base)) = stamps {
@@ -694,6 +851,20 @@ impl BatteryResources {
                     });
                     d.cmd_copy_image_to_buffer(cmd, self.images[GLITCHES].image, L::GENERAL, self.readback, &[one]);
                 }
+                if let Some(snap) = self.snapshot.as_mut().filter(|s| stages(step, stage, s.state.can_stage(), true)) {
+                    let sources = [self.parity.prev(), cur, RAW_OUT, FLOW_BASE];
+                    for (&index, &(_, offset, _)) in sources.iter().zip(&snap.layout.parts) {
+                        let img = &self.images[index];
+                        let region = vk::BufferImageCopy::default()
+                            .buffer_offset(offset)
+                            .image_subresource(
+                                vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1),
+                            )
+                            .image_extent(vk::Extent3D { width: img.width, height: img.height, depth: 1 });
+                        d.cmd_copy_image_to_buffer(cmd, img.image, L::GENERAL, snap.buffer, &[region]);
+                    }
+                    snap.state.staged(slot);
+                }
                 let to_host = vk::MemoryBarrier::default().src_access_mask(A::TRANSFER_WRITE).dst_access_mask(A::HOST_READ);
                 d.cmd_pipeline_barrier(cmd, S::TRANSFER, S::HOST, vk::DependencyFlags::empty(), &[to_host], &[], &[]);
                 self.readback_valid[slot] = true;
@@ -841,6 +1012,15 @@ impl BatteryResources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_interpolated_frame_is_staged() {
+        assert!(stages(BatteryStep::Interpolate, true, true, true));
+        assert!(!stages(BatteryStep::CopyAndPrime, true, true, true));
+        assert!(!stages(BatteryStep::Interpolate, false, true, true));
+        assert!(!stages(BatteryStep::Interpolate, true, false, true));
+        assert!(!stages(BatteryStep::Interpolate, true, true, false));
+    }
 
     #[test]
     fn a_glitch_value_is_read_once() {

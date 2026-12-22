@@ -342,7 +342,7 @@ impl FrameGen {
         if let Some(ready) = state.ready.take() {
             destroy_ready(device, &ready);
         }
-        if let Some(battery) = state.battery.take() {
+        if let Some(mut battery) = state.battery.take() {
             battery.destroy(&device.device);
         }
         if let Some(quality) = state.quality.take() {
@@ -417,7 +417,7 @@ impl FrameGen {
                 }
             }
             if drop_battery {
-                if let Some(b) = st.battery.take() {
+                if let Some(mut b) = st.battery.take() {
                     b.destroy(d);
                 }
                 st.battery_failed = false;
@@ -653,31 +653,6 @@ impl FrameGen {
             }
         }
         if recorded == Recorded::Battery {
-            if let (Some(dir), true) = (DUMP_DIR.as_ref(), st.capture.is_some()) {
-                let seen = match st.battery.as_ref() {
-                    Some(b) if d.wait_for_fences(&[slot.fence], true, 2_000_000_000).is_ok() => {
-                        b.counts(slot_index).map(|c| (b.glitches(slot_index), c.pixels))
-                    }
-                    _ => None,
-                };
-                let (g, pixels) = seen.unwrap_or((None, 0));
-                match st.capture.as_mut().map(|c| c.frame(g, pixels)) {
-                    Some(CaptureStep::Take(n)) => {
-                        st.capture = None;
-                        if let (Some(b), Some(ready)) = (st.battery.as_ref(), st.ready.as_ref()) {
-                            let path = auto_snapshot_dir(dir, n);
-                            let r = b.dump(device, ready.pool, queue, &path);
-                            let (g, share) = (g.unwrap_or(0), g.unwrap_or(0) as f32 * 100.0 / pixels.max(1) as f32);
-                            LOG.log(&format!("auto snapshot {n}: glitches {g} ({share:.2}%) to {}: {r:?}", path.display()));
-                        }
-                    }
-                    Some(CaptureStep::GiveUp(n)) => {
-                        st.capture = None;
-                        LOG.log(&format!("auto snapshot {n}: the glitch was gone before a frame could be saved"));
-                    }
-                    _ => {}
-                }
-            }
             if let Some(dir) = DUMP_DIR.as_ref().filter(|_| st.stats.generated % DUMP_CHECK_EVERY == 0) {
                 let trigger = dir.join("now");
                 if trigger.exists() {
@@ -740,7 +715,7 @@ impl FrameGen {
             return false;
         }
         let glitches = st.battery.as_mut().and_then(|b| b.take_glitches(slot_index));
-        let Some(battery) = st.battery.as_ref() else { return false };
+        let Some(battery) = st.battery.as_mut() else { return false };
         if let Some(c) = battery.counts(slot_index) {
             if is_cut(&c) {
                 st.window_cuts += 1;
@@ -748,6 +723,28 @@ impl FrameGen {
             st.window_buckets.add(&c);
             if let Some(g) = glitches {
                 st.window_glitches.add(g, c.pixels);
+            }
+            if let (Some(dir), Some(cap)) = (DUMP_DIR.as_ref(), st.capture.as_mut()) {
+                if battery.staged_slot_is(slot_index) {
+                    match cap.frame(glitches, c.pixels) {
+                        CaptureStep::Take(n) => {
+                            let path = auto_snapshot_dir(dir, n);
+                            battery.write_staged(path.clone(), n);
+                            let g = glitches.unwrap_or(0);
+                            let share = g as f32 * 100.0 / c.pixels.max(1) as f32;
+                            LOG.log(&format!("auto snapshot {n}: glitches {g} ({share:.2}%) to {}: Ok(())", path.display()));
+                            st.capture = None;
+                        }
+                        CaptureStep::GiveUp(n) => {
+                            battery.release_staging();
+                            LOG.log(&format!("auto snapshot {n}: the glitch was gone before a frame could be saved"));
+                            st.capture = None;
+                        }
+                        CaptureStep::Wait => battery.release_staging(),
+                    }
+                }
+            }
+            if let Some(g) = glitches {
                 if st.capture.is_none() {
                     if let Some(n) = st.gate.offer(g, c.pixels, START.elapsed().as_millis() as u64) {
                         st.capture = Some(Capture::new(n));
@@ -870,7 +867,7 @@ impl FrameGen {
         } else {
             match (self.battery_pipelines(st, id, device), st.battery.as_mut()) {
                 (Some(p), Some(b)) => {
-                    let step = b.record(d, cmd, &p, game, spares, slot_index, inner, DUMP_DIR.is_some());
+                    let step = b.record(d, cmd, &p, game, spares, slot_index, inner, DUMP_DIR.is_some(), st.capture.is_some());
                     if inner.is_some() {
                         mask |= if step == crate::battery::BatteryStep::Interpolate { 0b11_1111 } else { 0b10_0011 };
                     }
@@ -961,7 +958,7 @@ impl FrameGen {
                 return None;
             }
             let slots = st.ready.as_ref().map_or(0, |r| r.slots.len());
-            match BatteryResources::create(device, &pipelines, self.extent, format, slots, self.max_generated()) {
+            match BatteryResources::create(device, &pipelines, self.extent, format, slots, self.max_generated(), DUMP_DIR.is_some()) {
                 Ok(b) => st.battery = Some(b),
                 Err(e) => {
                     st.battery_failed = true;
