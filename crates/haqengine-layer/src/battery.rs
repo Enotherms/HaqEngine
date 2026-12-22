@@ -6,7 +6,7 @@ use crate::state::DeviceData;
 use ash::vk;
 use haqengine_core::PackedFormat;
 use haqengine_core::flow::{BLOCK, LEVELS, level_radius};
-use haqengine_core::glitch::{Staging, StagingLayout, staging_layout};
+use haqengine_core::glitch::{Staging, StagingLayout, big_motion_share, staging_layout};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -108,6 +108,59 @@ const READBACK_STRIDE: usize = 16;
 struct Mapped(*mut u8);
 unsafe impl Send for Mapped {}
 
+/// Byte offset and length of `slot`'s level-0 flow (rg32f, `w`×`h` blocks) in the flow readback.
+pub fn flow_part(slot: usize, w: u32, h: u32) -> (u64, u64) {
+    let len = w as u64 * h as u64 * 8;
+    (slot as u64 * len, len)
+}
+
+/// A mapped host-visible, coherent buffer of `size` bytes for GPU copies the CPU reads,
+/// preferring cached memory.
+///
+/// # Safety
+/// `d` must be live.
+unsafe fn host_buffer(
+    d: &ash::Device,
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    size: u64,
+) -> Result<(vk::Buffer, vk::DeviceMemory, Mapped), vk::Result> {
+    let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST), None)?;
+    let req = d.get_buffer_memory_requirements(buffer);
+    let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+    let find = |flags: vk::MemoryPropertyFlags| {
+        (0..memory.memory_type_count)
+            .find(|&i| req.memory_type_bits & (1 << i) != 0 && memory.memory_types[i as usize].property_flags.contains(flags))
+    };
+    let Some(kind) = find(coherent | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| find(coherent)) else {
+        d.destroy_buffer(buffer, None);
+        return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
+    };
+    let mem = match d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind), None) {
+        Ok(m) => m,
+        Err(e) => {
+            d.destroy_buffer(buffer, None);
+            return Err(e);
+        }
+    };
+    match d.bind_buffer_memory(buffer, mem, 0).and_then(|_| d.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())) {
+        Ok(ptr) => Ok((buffer, mem, Mapped(ptr as *mut u8))),
+        Err(e) => {
+            d.destroy_buffer(buffer, None);
+            d.free_memory(mem, None);
+            Err(e)
+        }
+    }
+}
+
+/// Each slot's level-0 flow, copied for the CPU when snapshots are on.
+struct FlowReadback {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    mapped: Mapped,
+    width: u32,
+    height: u32,
+}
+
 /// The host-visible buffer an armed capture copies its frames into, and the thread that writes
 /// a kept frame to disk. Exists only when snapshots are on.
 struct SnapshotStaging {
@@ -128,41 +181,16 @@ impl SnapshotStaging {
         memory: &vk::PhysicalDeviceMemoryProperties,
         layout: StagingLayout,
     ) -> Result<SnapshotStaging, vk::Result> {
-        let buffer = d.create_buffer(&vk::BufferCreateInfo::default().size(layout.size).usage(vk::BufferUsageFlags::TRANSFER_DST), None)?;
-        let req = d.get_buffer_memory_requirements(buffer);
-        let coherent = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let find = |flags: vk::MemoryPropertyFlags| {
-            (0..memory.memory_type_count)
-                .find(|&i| req.memory_type_bits & (1 << i) != 0 && memory.memory_types[i as usize].property_flags.contains(flags))
-        };
-        let Some(kind) = find(coherent | vk::MemoryPropertyFlags::HOST_CACHED).or_else(|| find(coherent)) else {
-            d.destroy_buffer(buffer, None);
-            return Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY);
-        };
-        let mem = match d.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(kind), None) {
-            Ok(m) => m,
-            Err(e) => {
-                d.destroy_buffer(buffer, None);
-                return Err(e);
-            }
-        };
-        let mapped = d.bind_buffer_memory(buffer, mem, 0).and_then(|_| d.map_memory(mem, 0, layout.size, vk::MemoryMapFlags::empty()));
-        match mapped {
-            Ok(ptr) => Ok(SnapshotStaging {
-                buffer,
-                memory: mem,
-                mapped: Mapped(ptr as *mut u8),
-                layout,
-                state: Staging::default(),
-                writer: None,
-                done: Arc::new(AtomicBool::new(false)),
-            }),
-            Err(e) => {
-                d.destroy_buffer(buffer, None);
-                d.free_memory(mem, None);
-                Err(e)
-            }
-        }
+        let (buffer, memory, mapped) = host_buffer(d, memory, layout.size)?;
+        Ok(SnapshotStaging {
+            buffer,
+            memory,
+            mapped,
+            layout,
+            state: Staging::default(),
+            writer: None,
+            done: Arc::new(AtomicBool::new(false)),
+        })
     }
 
     /// Marks the buffer free again once the writer thread has ended.
@@ -234,6 +262,9 @@ pub struct BatteryResources {
     has_prev: bool,
     initialized: bool,
     snapshot: Option<SnapshotStaging>,
+    flow_readback: Option<FlowReadback>,
+    /// Slots whose last recorded frame copied its flow and was not read yet.
+    flow_valid: Vec<bool>,
 }
 
 unsafe fn create_image(
@@ -507,6 +538,8 @@ impl BatteryResources {
             has_prev: false,
             initialized: false,
             snapshot: None,
+            flow_readback: None,
+            flow_valid: vec![false; slots],
         };
         for p in 0..2 {
             for l in 1..LEVELS {
@@ -531,6 +564,11 @@ impl BatteryResources {
             match SnapshotStaging::create(d, &memory, layout) {
                 Ok(s) => res.snapshot = Some(s),
                 Err(e) => crate::state::LOG.log(&format!("snapshots: no staging memory ({e:?}), auto snapshots off")),
+            }
+            let (fw, fh) = flows[0];
+            match host_buffer(d, &memory, flow_part(slots.max(1), fw, fh).0) {
+                Ok((buffer, memory, mapped)) => res.flow_readback = Some(FlowReadback { buffer, memory, mapped, width: fw, height: fh }),
+                Err(e) => crate::state::LOG.log(&format!("snapshots: no flow readback ({e:?})")),
             }
         }
         Ok(res)
@@ -573,6 +611,18 @@ impl BatteryResources {
             return None;
         }
         Some(unsafe { *(self.mapped.0.add(slot * READBACK_STRIDE + 8) as *const u32) })
+    }
+
+    /// Share of `slot`'s flow blocks with large motion, for the frame last recorded there once its
+    /// fence has signalled; each frame's share is returned only once.
+    pub fn take_big_share(&mut self, slot: usize) -> Option<f32> {
+        let f = self.flow_readback.as_ref()?;
+        if !take_flag(&mut self.flow_valid, slot) {
+            return None;
+        }
+        let (offset, len) = flow_part(slot, f.width, f.height);
+        let flow = unsafe { std::slice::from_raw_parts(f.mapped.0.add(offset as usize) as *const [f32; 2], len as usize / 8) };
+        Some(big_motion_share(flow))
     }
 
     /// Whether the staging buffer holds the frame last recorded in `slot`.
@@ -655,6 +705,11 @@ impl BatteryResources {
     pub unsafe fn destroy(&mut self, d: &ash::Device) {
         if let Some(mut s) = self.snapshot.take() {
             s.destroy(d);
+        }
+        if let Some(f) = self.flow_readback.take() {
+            d.unmap_memory(f.memory);
+            d.destroy_buffer(f.buffer, None);
+            d.free_memory(f.memory, None);
         }
         if !self.mapped.0.is_null() {
             d.unmap_memory(self.readback_memory);
@@ -851,6 +906,16 @@ impl BatteryResources {
                     });
                     d.cmd_copy_image_to_buffer(cmd, self.images[GLITCHES].image, L::GENERAL, self.readback, &[one]);
                 }
+                self.flow_valid[slot] = false;
+                if let (true, Some(f)) = (check, self.flow_readback.as_ref()) {
+                    let flow = &self.images[FLOW_BASE];
+                    let region = vk::BufferImageCopy::default()
+                        .buffer_offset(flow_part(slot, f.width, f.height).0)
+                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                        .image_extent(vk::Extent3D { width: flow.width, height: flow.height, depth: 1 });
+                    d.cmd_copy_image_to_buffer(cmd, flow.image, L::GENERAL, f.buffer, &[region]);
+                    self.flow_valid[slot] = true;
+                }
                 if let Some(snap) = self.snapshot.as_mut().filter(|s| stages(step, stage, s.state.can_stage(), true)) {
                     let sources = [self.parity.prev(), cur, RAW_OUT, FLOW_BASE];
                     for (&index, &(_, offset, _)) in sources.iter().zip(&snap.layout.parts) {
@@ -877,6 +942,7 @@ impl BatteryResources {
             if slot < self.readback_valid.len() {
                 self.readback_valid[slot] = false;
                 self.glitch_valid[slot] = false;
+                self.flow_valid[slot] = false;
             }
             for &spare in spares {
                 d.cmd_copy_image(cmd, game, L::TRANSFER_SRC_OPTIMAL, spare, L::TRANSFER_DST_OPTIMAL, &[full]);
@@ -1012,6 +1078,12 @@ impl BatteryResources {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flow_part_places_each_slot() {
+        assert_eq!(flow_part(0, 81, 51), (0, 81 * 51 * 8));
+        assert_eq!(flow_part(2, 81, 51), (2 * 81 * 51 * 8, 81 * 51 * 8));
+    }
 
     #[test]
     fn only_an_interpolated_frame_is_staged() {

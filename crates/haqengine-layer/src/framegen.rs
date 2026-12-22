@@ -13,7 +13,7 @@ use ash::vk::Handle;
 use haqengine_core::cadence::Ladder;
 use haqengine_core::frame_cap::FrameCap;
 use haqengine_core::frame_change::{ChangeCounts, StillBuckets, StillDetector, is_cut};
-use haqengine_core::glitch::{Capture, CaptureStep, GlitchWindow, SnapshotGate};
+use haqengine_core::glitch::{Capture, CaptureStep, GlitchWindow, MenuWindow, SnapshotGate};
 use haqengine_core::load_cap::{LoadCap, RateMeter};
 use haqengine_core::pacing::pace_target;
 use haqengine_core::{FrameStats, MAX_GENERATED, Mode, PackedFormat, should_log};
@@ -154,6 +154,8 @@ pub struct GenState {
     pub window_buckets: StillBuckets,
     /// Glitch shares since the last log line (snapshots on only).
     pub window_glitches: GlitchWindow,
+    /// Menu-like frames since the last log line (snapshots on only).
+    pub window_menu: MenuWindow,
     /// Decides when a glitch count takes a snapshot by itself.
     pub gate: SnapshotGate,
     /// An automatic snapshot waiting for a frame that itself glitches.
@@ -263,6 +265,7 @@ impl FrameGen {
                 window_still: 0,
                 window_buckets: StillBuckets::default(),
                 window_glitches: GlitchWindow::default(),
+                window_menu: MenuWindow::default(),
                 gate: SnapshotGate::new(),
                 capture: None,
                 mode: engine_mode(mode, battery_format.is_some(), quality_ok),
@@ -784,6 +787,9 @@ impl FrameGen {
             if let Some(g) = glitches {
                 st.window_glitches.add(g, c.pixels);
             }
+            if let Some(big) = battery.take_big_share(slot_index) {
+                st.window_menu.add(c.still, c.pixels, big);
+            }
             if let (Some(dir), Some(cap)) = (DUMP_DIR.as_ref(), st.capture.as_mut()) {
                 if battery.staged_slot_is(slot_index) {
                     match cap.frame(glitches, c.pixels) {
@@ -1187,7 +1193,9 @@ fn note_queued(st: &mut GenState, r: vk::Result, present_id: u64, real_start: Op
 /// Updates counters and timing windows after one real present, logging every 10 seconds.
 fn record(st: &mut GenState, id: u64, start: Instant, generated: u64, skipped: bool) {
     let now = Instant::now();
-    let GenState { stats: s, quality: q, battery: bat, window_cuts, window_still, window_buckets, window_glitches, watch, .. } = st;
+    let GenState {
+        stats: s, quality: q, battery: bat, window_cuts, window_still, window_buckets, window_glitches, window_menu, watch, ..
+    } = st;
     s.real += 1;
     s.generated += generated;
     s.window_real += 1;
@@ -1213,11 +1221,13 @@ fn record(st: &mut GenState, id: u64, start: Instant, generated: u64, skipped: b
                 .map(|c| format!(", quality cuts {} copies {} restarts {}", c.cuts, c.copies, c.restarts))
                 .unwrap_or_default();
             let quality = if bat.is_some() {
-                let c = change_suffix(*window_cuts, *window_still, window_buckets, DUMP_DIR.is_some().then_some(&*window_glitches));
+                let debug = DUMP_DIR.is_some().then_some((&*window_glitches, &*window_menu));
+                let c = change_suffix(*window_cuts, *window_still, window_buckets, debug);
                 *window_cuts = 0;
                 *window_still = 0;
                 window_buckets.clear();
                 window_glitches.clear();
+                window_menu.clear();
                 quality + &c
             } else {
                 quality
@@ -1308,10 +1318,10 @@ pub fn out_fps(real_fps: f32, real: u64, generated: u64) -> f32 {
     if real == 0 { real_fps } else { real_fps * (real + generated) as f32 / real as f32 }
 }
 
-/// The log line's change fields, with the glitch shares when snapshots are on.
-pub fn change_suffix(cuts: u64, still: u64, buckets: &StillBuckets, glitches: Option<&GlitchWindow>) -> String {
-    let glitches = glitches.map(|g| g.to_string()).unwrap_or_default();
-    format!(", cuts {cuts}, still {still}, {buckets}{glitches}")
+/// The log line's change fields, with the glitch shares and menu-like counts when snapshots are on.
+pub fn change_suffix(cuts: u64, still: u64, buckets: &StillBuckets, debug: Option<(&GlitchWindow, &MenuWindow)>) -> String {
+    let debug = debug.map(|(g, m)| format!("{g}{m}")).unwrap_or_default();
+    format!(", cuts {cuts}, still {still}, {buckets}{debug}")
 }
 
 /// Whether a frame recorded now is copied for an armed capture: only when it shows generated
@@ -1473,9 +1483,11 @@ mod tests {
         assert_eq!(change_suffix(0, 0, &StillBuckets::default(), None), ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0");
         let mut g = GlitchWindow::default();
         g.add(310, 100_000);
+        let mut m = MenuWindow::default();
+        m.add(608, 1000, 0.25);
         assert_eq!(
-            change_suffix(0, 0, &StillBuckets::default(), Some(&g)),
-            ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0, glitch max 0.31%, over 1"
+            change_suffix(0, 0, &StillBuckets::default(), Some((&g, &m))),
+            ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0, glitch max 0.31%, over 1, menu-like 1, still-heavy 1 big max 25.0%"
         );
     }
 

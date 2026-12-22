@@ -162,6 +162,60 @@ impl Staging {
     }
 }
 
+/// A level-0 flow block moves a lot when `|x| + |y|` reaches this many flow units.
+pub const BIG_MOTION: f32 = 8.0;
+/// Share of still pixels from which a frame looks like a menu.
+pub const MENU_STILL: f32 = 0.40;
+/// Share of blocks with large motion from which a mostly still frame looks like a menu.
+pub const MENU_BIG: f32 = 0.10;
+
+/// Share of flow blocks that move a lot (`BIG_MOTION`); 0 for no blocks.
+pub fn big_motion_share(flow: &[[f32; 2]]) -> f32 {
+    if flow.is_empty() {
+        return 0.0;
+    }
+    let big = flow.iter().filter(|v| v[0].abs() + v[1].abs() >= BIG_MOTION).count();
+    big as f32 / flow.len() as f32
+}
+
+/// A frame that is mostly still while a large part of it moves a lot, as a menu with a sliding
+/// panel or a scrolling list.
+pub fn is_menu_like(still: u32, pixels: u32, big: f32) -> bool {
+    pixels > 0 && still as f32 >= MENU_STILL * pixels as f32 && big >= MENU_BIG
+}
+
+/// Menu-like frames over one log window, with the frames that were mostly still and the largest
+/// big-motion share among them.
+#[derive(Debug, Default)]
+pub struct MenuWindow {
+    menu_like: u64,
+    still_heavy: u64,
+    big_max: f32,
+}
+
+impl MenuWindow {
+    pub fn add(&mut self, still: u32, pixels: u32, big: f32) {
+        if pixels == 0 || (still as f32) < MENU_STILL * pixels as f32 {
+            return;
+        }
+        self.still_heavy += 1;
+        self.big_max = self.big_max.max(big);
+        if is_menu_like(still, pixels, big) {
+            self.menu_like += 1;
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = MenuWindow::default();
+    }
+}
+
+impl fmt::Display for MenuWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, ", menu-like {}, still-heavy {} big max {:.1}%", self.menu_like, self.still_heavy, self.big_max * 100.0)
+    }
+}
+
 /// Glitch counts over one log window.
 #[derive(Debug, Default)]
 pub struct GlitchWindow {
@@ -285,6 +339,40 @@ mod tests {
         assert_eq!(w.to_string(), ", glitch max 0.31%, over 1");
         w.clear();
         assert_eq!(w.to_string(), ", glitch max 0.00%, over 0");
+    }
+
+    #[test]
+    fn big_motion_share_counts_blocks() {
+        let mut flow = vec![[0.0f32, 0.0]; 81 * 51];
+        for v in flow.iter_mut().take(413) {
+            *v = [0.0, -37.0];
+        }
+        flow[500] = [4.0, -4.0];
+        flow[501] = [3.0, -4.0];
+        let share = big_motion_share(&flow);
+        assert!((share - 414.0 / (81.0 * 51.0)).abs() < 1e-6, "{share}");
+        assert_eq!(big_motion_share(&[]), 0.0);
+    }
+
+    #[test]
+    fn menu_rule_matches_the_snapshots() {
+        assert!(is_menu_like(608, 1000, 0.2155));
+        assert!(is_menu_like(679, 1000, 0.2245));
+        assert!(!is_menu_like(8, 1000, 0.6925));
+        assert!(!is_menu_like(75, 1000, 0.5822));
+        assert!(!is_menu_like(119, 1000, 0.001));
+        assert!(!is_menu_like(990, 1000, 0.05));
+    }
+
+    #[test]
+    fn menu_window_suffix() {
+        let mut w = MenuWindow::default();
+        w.add(608, 1000, 0.216);
+        w.add(500, 1000, 0.05);
+        w.add(8, 1000, 0.70);
+        assert_eq!(w.to_string(), ", menu-like 1, still-heavy 2 big max 21.6%");
+        w.clear();
+        assert_eq!(w.to_string(), ", menu-like 0, still-heavy 0 big max 0.0%");
     }
 
     #[test]
