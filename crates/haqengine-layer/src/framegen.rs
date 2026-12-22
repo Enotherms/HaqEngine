@@ -90,6 +90,48 @@ pub struct GenStats {
     pub window_generated: u64,
     /// Time spent waiting for the screen before queueing generated presents.
     pub pace_wait: FrameStats,
+    /// Where a present's time goes (with `HAQENGINE_TIMING`).
+    pub stages: Box<PresentStages>,
+}
+
+/// Time per present stage, sampled only with `HAQENGINE_TIMING`: the engine cap's hold, the wait
+/// for the frame slot's fence, acquiring the spare images, and queueing all presents.
+#[derive(Default)]
+pub struct PresentStages {
+    pub held: FrameStats,
+    pub slot: FrameStats,
+    pub acquire: FrameStats,
+    pub queue: FrameStats,
+}
+
+impl PresentStages {
+    fn clear(&mut self) {
+        for s in [&mut self.held, &mut self.slot, &mut self.acquire, &mut self.queue] {
+            s.clear();
+        }
+    }
+}
+
+/// A timestamp for a present stage, only when timing is on.
+fn stage_clock() -> Option<Instant> {
+    crate::state::SETTINGS.timing.then(Instant::now)
+}
+
+fn micros(d: std::time::Duration) -> u32 {
+    d.as_micros().min(u32::MAX as u128) as u32
+}
+
+/// The log suffix for the present stages that have samples.
+pub fn stage_suffix(
+    held: Option<haqengine_core::Summary>,
+    slot: Option<haqengine_core::Summary>,
+    acquire: Option<haqengine_core::Summary>,
+    queue: Option<haqengine_core::Summary>,
+) -> String {
+    [("held", held), ("slot", slot), ("acquire", acquire), ("queue", queue)]
+        .into_iter()
+        .filter_map(|(name, s)| s.map(|s| format!(", {name} {:.2} ms p99 {:.2}", s.mean_ms, s.p99_ms)))
+        .collect()
 }
 
 pub struct GenState {
@@ -208,6 +250,7 @@ impl FrameGen {
                     window_real: 0,
                     window_generated: 0,
                     pace_wait: FrameStats::new(),
+                    stages: Box::default(),
                 },
                 battery: None,
                 battery_failed: false,
@@ -514,7 +557,11 @@ impl FrameGen {
         crate::frame_limits::cadence_step(&mut st, id, start, live, self.multiplier);
         st.rate.frame(start);
         let cap = crate::frame_limits::cap_now(&mut st, id, start, live);
+        let held_from = start;
         let start = crate::frame_limits::hold_to_cap(&mut st, id, cap, start);
+        if crate::state::SETTINGS.timing {
+            st.stats.stages.held.push(micros(start - held_from));
+        }
         if st.live_multiplier < 2 {
             return pass(&mut st, false);
         }
@@ -540,7 +587,12 @@ impl FrameGen {
         };
         st.next = st.next.wrapping_add(1);
         let d = &device.device;
-        match d.wait_for_fences(&[slot.fence], true, SLOT_WAIT_NS) {
+        let slot_clock = stage_clock();
+        let waited = d.wait_for_fences(&[slot.fence], true, SLOT_WAIT_NS);
+        if let Some(t) = slot_clock {
+            st.stats.stages.slot.push(micros(t.elapsed()));
+        }
+        match waited {
             Ok(()) => {}
             Err(vk::Result::TIMEOUT) => return pass(&mut st, true),
             Err(e) => {
@@ -563,6 +615,7 @@ impl FrameGen {
             }
         }
         let mut spares = [0u32; MAX_GENERATED];
+        let acquire_clock = stage_clock();
         for k in 0..count {
             let r = (device.swapchain.acquire_next_image_khr)(
                 d.handle(),
@@ -588,6 +641,9 @@ impl FrameGen {
                     return self.give_back(&mut st, device, queue, pi, swapchain, &spares[..k], &slot.acquired[..k], id, start, false);
                 }
             }
+        }
+        if let Some(t) = acquire_clock {
+            st.stats.stages.acquire.push(micros(t.elapsed()));
         }
         let spares = &spares[..count];
         let acquired = &slot.acquired[..count];
@@ -676,6 +732,7 @@ impl FrameGen {
             }
         }
         let mut result = vk::Result::SUCCESS;
+        let queue_clock = stage_clock();
         for k in 0..count {
             let wait = [signals[k]];
             let index = [spares[k]];
@@ -700,6 +757,9 @@ impl FrameGen {
             real_present.p_next = &real_id as *const vk::PresentIdKHR as *const std::ffi::c_void;
         }
         let r_real = next_present(queue, &real_present);
+        if let Some(t) = queue_clock {
+            st.stats.stages.queue.push(micros(t.elapsed()));
+        }
         if tag {
             let resumed = st.stats.last_present;
             note_queued(&mut st, r_real, ids[count], resumed);
@@ -1169,6 +1229,9 @@ fn record(st: &mut GenState, id: u64, start: Instant, generated: u64, skipped: b
                 .map(|v| format!(", to screen {:.2} ms p99 {:.2}", v.mean_ms, v.p99_ms))
                 .unwrap_or_default();
             let paced = s.pace_wait.summary().map(|p| format!(", paced {:.2} ms p99 {:.2}", p.mean_ms, p.p99_ms)).unwrap_or_default();
+            let stages = &s.stages;
+            let paced =
+                paced + &stage_suffix(stages.held.summary(), stages.slot.summary(), stages.acquire.summary(), stages.queue.summary());
             LOG.log(&format!(
                 "swapchain {id}: real {real_fps:.1} fps, out {:.1} fps, interval mean {:.2} ms sd {:.2} p99 {:.2}, added {:.2} ms p99 {:.2}, skipped {}{shown}{paced}{gpu}{quality}",
                 out_fps(real_fps, s.window_real, s.window_generated),
@@ -1188,6 +1251,7 @@ fn record(st: &mut GenState, id: u64, start: Instant, generated: u64, skipped: b
         }
         s.phases.clear();
         s.pace_wait.clear();
+        s.stages.clear();
         s.window_real = 0;
         s.window_generated = 0;
         s.last_log_ms = now_ms;
@@ -1413,6 +1477,21 @@ mod tests {
             change_suffix(0, 0, &StillBuckets::default(), Some(&g)),
             ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0, glitch max 0.31%, over 1"
         );
+    }
+
+    #[test]
+    fn stage_suffix_lists_measured_stages() {
+        let s = |m: f32, p: f32| Some(haqengine_core::Summary { count: 3, mean_ms: m, stddev_ms: 0.0, p99_ms: p });
+        assert_eq!(
+            stage_suffix(s(1.0, 2.0), s(0.5, 0.75), s(12.25, 16.5), s(0.1, 0.2)),
+            ", held 1.00 ms p99 2.00, slot 0.50 ms p99 0.75, acquire 12.25 ms p99 16.50, queue 0.10 ms p99 0.20"
+        );
+        assert_eq!(stage_suffix(None, s(0.5, 0.75), None, None), ", slot 0.50 ms p99 0.75");
+    }
+
+    #[test]
+    fn stage_suffix_is_empty_without_samples() {
+        assert_eq!(stage_suffix(None, None, None, None), "");
     }
 
     #[test]
