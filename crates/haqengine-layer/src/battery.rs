@@ -6,7 +6,7 @@ use crate::state::DeviceData;
 use ash::vk;
 use haqengine_core::PackedFormat;
 use haqengine_core::flow::{BLOCK, LEVELS, level_radius};
-use haqengine_core::glitch::{Staging, StagingLayout, big_motion_share, staging_layout};
+use haqengine_core::glitch::{Staging, StagingLayout, staging_layout};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -108,12 +108,6 @@ const READBACK_STRIDE: usize = 16;
 struct Mapped(*mut u8);
 unsafe impl Send for Mapped {}
 
-/// Byte offset and length of `slot`'s level-0 flow (rg32f, `w`×`h` blocks) in the flow readback.
-pub fn flow_part(slot: usize, w: u32, h: u32) -> (u64, u64) {
-    let len = w as u64 * h as u64 * 8;
-    (slot as u64 * len, len)
-}
-
 /// A mapped host-visible, coherent buffer of `size` bytes for GPU copies the CPU reads,
 /// preferring cached memory.
 ///
@@ -150,15 +144,6 @@ unsafe fn host_buffer(
             Err(e)
         }
     }
-}
-
-/// Each slot's level-0 flow, copied for the CPU when snapshots are on.
-struct FlowReadback {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    mapped: Mapped,
-    width: u32,
-    height: u32,
 }
 
 /// The host-visible buffer an armed capture copies its frames into, and the thread that writes
@@ -262,9 +247,9 @@ pub struct BatteryResources {
     has_prev: bool,
     initialized: bool,
     snapshot: Option<SnapshotStaging>,
-    flow_readback: Option<FlowReadback>,
-    /// Slots whose last recorded frame copied its flow and was not read yet.
-    flow_valid: Vec<bool>,
+    stats_set: vk::DescriptorSet,
+    /// Level-0 flow blocks, for the menu fallback's share of large motion.
+    blocks: u32,
 }
 
 unsafe fn create_image(
@@ -463,7 +448,7 @@ impl BatteryResources {
             specs.push((vk::Format::R32G32_SFLOAT, w, h));
         }
         specs.push((vk::Format::R32G32_SFLOAT, 1, 1));
-        specs.push((vk::Format::R32_UINT, 2, haqengine_core::MAX_GENERATED as u32));
+        specs.push((vk::Format::R32_UINT, 3, haqengine_core::MAX_GENERATED as u32));
         let tile = haqengine_core::blend::TILE;
         specs.push((
             vk::Format::R32_UINT,
@@ -504,9 +489,10 @@ impl BatteryResources {
             let warp = allocate(d, pool, &pipelines.warp, 2 * outputs)?;
             let fixup = allocate(d, pool, &pipelines.fixup, 2 * outputs)?;
             let glitch = allocate(d, pool, &pipelines.glitch, 2)?;
-            Ok((luma, reduce, matching, median, warp, fixup, glitch))
+            let stats = allocate(d, pool, &pipelines.flow_stats, 1)?;
+            Ok((luma, reduce, matching, median, warp, fixup, glitch, stats))
         })();
-        let (luma, reduce, matching, median, warp, fixup, glitch) = match sets {
+        let (luma, reduce, matching, median, warp, fixup, glitch, stats) = match sets {
             Ok(s) => s,
             Err(e) => {
                 d.destroy_descriptor_pool(pool, None);
@@ -538,8 +524,8 @@ impl BatteryResources {
             has_prev: false,
             initialized: false,
             snapshot: None,
-            flow_readback: None,
-            flow_valid: vec![false; slots],
+            stats_set: stats[0],
+            blocks: flows[0].0 * flows[0].1,
         };
         for p in 0..2 {
             for l in 1..LEVELS {
@@ -564,11 +550,6 @@ impl BatteryResources {
             match SnapshotStaging::create(d, &memory, layout) {
                 Ok(s) => res.snapshot = Some(s),
                 Err(e) => crate::state::LOG.log(&format!("snapshots: no staging memory ({e:?}), auto snapshots off")),
-            }
-            let (fw, fh) = flows[0];
-            match host_buffer(d, &memory, flow_part(slots.max(1), fw, fh).0) {
-                Ok((buffer, memory, mapped)) => res.flow_readback = Some(FlowReadback { buffer, memory, mapped, width: fw, height: fh }),
-                Err(e) => crate::state::LOG.log(&format!("snapshots: no flow readback ({e:?})")),
             }
         }
         Ok(res)
@@ -613,16 +594,13 @@ impl BatteryResources {
         Some(unsafe { *(self.mapped.0.add(slot * READBACK_STRIDE + 8) as *const u32) })
     }
 
-    /// Share of `slot`'s flow blocks with large motion, for the frame last recorded there once its
-    /// fence has signalled; each frame's share is returned only once.
-    pub fn take_big_share(&mut self, slot: usize) -> Option<f32> {
-        let f = self.flow_readback.as_ref()?;
-        if !take_flag(&mut self.flow_valid, slot) {
+    /// The large-motion flow blocks of the frame last recorded in `slot` and the number of blocks,
+    /// once that slot's fence has signalled; `None` before the slot was ever used.
+    pub fn big(&self, slot: usize) -> Option<(u32, u32)> {
+        if !self.readback_valid.get(slot).copied().unwrap_or(false) || self.mapped.0.is_null() {
             return None;
         }
-        let (offset, len) = flow_part(slot, f.width, f.height);
-        let flow = unsafe { std::slice::from_raw_parts(f.mapped.0.add(offset as usize) as *const [f32; 2], len as usize / 8) };
-        Some(big_motion_share(flow))
+        Some((unsafe { *(self.mapped.0.add(slot * READBACK_STRIDE + 12) as *const u32) }, self.blocks))
     }
 
     /// Whether the staging buffer holds the frame last recorded in `slot`.
@@ -698,6 +676,7 @@ impl BatteryResources {
         for l in 1..LEVELS {
             write_set(d, self.median_sets[l - 1], &[v(FLOW_BASE + l), v(MEDIAN_BASE + l - 1)]);
         }
+        write_set(d, self.stats_set, &[v(FLOW_BASE), v(COUNTERS)]);
     }
 
     /// # Safety
@@ -705,11 +684,6 @@ impl BatteryResources {
     pub unsafe fn destroy(&mut self, d: &ash::Device) {
         if let Some(mut s) = self.snapshot.take() {
             s.destroy(d);
-        }
-        if let Some(f) = self.flow_readback.take() {
-            d.unmap_memory(f.memory);
-            d.destroy_buffer(f.buffer, None);
-            d.free_memory(f.memory, None);
         }
         if !self.mapped.0.is_null() {
             d.unmap_memory(self.readback_memory);
@@ -850,6 +824,8 @@ impl BatteryResources {
                 );
             }
             memory_barrier(d, cmd, S::TRANSFER, S::COMPUTE_SHADER);
+            let (fw, fh) = flows[0];
+            dispatch(d, cmd, &p.flow_stats, self.stats_set, &push2(fw.to_le_bytes(), fh.to_le_bytes()), ((fw * fh).div_ceil(64), 1));
             let threshold = haqengine_core::frame_change::cut_threshold_pixels(w * h);
             let blends = spares.len().max(1);
             let m = blends as u32 + 1;
@@ -876,6 +852,8 @@ impl BatteryResources {
                     (k as u32).to_le_bytes(),
                     t.to_le_bytes(),
                     fmt.to_le_bytes(),
+                    self.blocks.to_le_bytes(),
+                    u32::from(crate::state::SETTINGS.menu).to_le_bytes(),
                 ];
                 dispatch(d, cmd, &p.fixup, set, fix.as_flattened(), groups(w, h));
             }
@@ -906,16 +884,11 @@ impl BatteryResources {
                     });
                     d.cmd_copy_image_to_buffer(cmd, self.images[GLITCHES].image, L::GENERAL, self.readback, &[one]);
                 }
-                self.flow_valid[slot] = false;
-                if let (true, Some(f)) = (check, self.flow_readback.as_ref()) {
-                    let flow = &self.images[FLOW_BASE];
-                    let region = vk::BufferImageCopy::default()
-                        .buffer_offset(flow_part(slot, f.width, f.height).0)
-                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                        .image_extent(vk::Extent3D { width: flow.width, height: flow.height, depth: 1 });
-                    d.cmd_copy_image_to_buffer(cmd, flow.image, L::GENERAL, f.buffer, &[region]);
-                    self.flow_valid[slot] = true;
-                }
+                let big = region
+                    .buffer_offset((slot * READBACK_STRIDE + 12) as u64)
+                    .image_offset(vk::Offset3D { x: 2, y: 0, z: 0 })
+                    .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 });
+                d.cmd_copy_image_to_buffer(cmd, self.images[COUNTERS].image, L::GENERAL, self.readback, &[big]);
                 if let Some(snap) = self.snapshot.as_mut().filter(|s| stages(step, stage, s.state.can_stage(), true)) {
                     let sources = [self.parity.prev(), cur, RAW_OUT, FLOW_BASE];
                     for (&index, &(_, offset, _)) in sources.iter().zip(&snap.layout.parts) {
@@ -942,7 +915,6 @@ impl BatteryResources {
             if slot < self.readback_valid.len() {
                 self.readback_valid[slot] = false;
                 self.glitch_valid[slot] = false;
-                self.flow_valid[slot] = false;
             }
             for &spare in spares {
                 d.cmd_copy_image(cmd, game, L::TRANSFER_SRC_OPTIMAL, spare, L::TRANSFER_DST_OPTIMAL, &[full]);
@@ -1078,12 +1050,6 @@ impl BatteryResources {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flow_part_places_each_slot() {
-        assert_eq!(flow_part(0, 81, 51), (0, 81 * 51 * 8));
-        assert_eq!(flow_part(2, 81, 51), (2 * 81 * 51 * 8, 81 * 51 * 8));
-    }
 
     #[test]
     fn only_an_interpolated_frame_is_staged() {

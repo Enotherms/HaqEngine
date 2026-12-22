@@ -15,6 +15,8 @@ layout(push_constant) uniform Push {
     uint row;
     float t;
     uint format;
+    uint blocks;
+    uint menu;
 } pc;
 
 const uint TILE = 16u;
@@ -83,10 +85,19 @@ float fallback_weight(ivec2 p, ivec2 home) {
     return clamp((s - FALLBACK_FROM) / (FALLBACK_FULL - FALLBACK_FROM), 0.0, 1.0);
 }
 
+bool menu_like() {
+    if (pc.menu == 0u || pc.blocks == 0u) {
+        return false;
+    }
+    uint still = imageLoad(counters, ivec2(1, int(pc.row))).r;
+    uint big = imageLoad(counters, ivec2(2, 0)).r;
+    return still * 10u >= pc.w * pc.h * 4u && big * 10u >= pc.blocks;
+}
+
 void main() {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
     bool inside = p.x < int(pc.w) && p.y < int(pc.h);
-    if (imageLoad(counters, ivec2(0, int(pc.row))).r > pc.cut_threshold) {
+    if (imageLoad(counters, ivec2(0, int(pc.row))).r > pc.cut_threshold || menu_like()) {
         if (inside) {
             imageStore(dst, p, uvec4(imageLoad(cur_frame, p).r, 0u, 0u, 0u));
         }

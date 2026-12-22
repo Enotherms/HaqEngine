@@ -327,8 +327,10 @@ pub const BATTERY_BLEND_PACKED: Shader = Shader {
 };
 
 /// Shows the current frame on a scene cut: bindings 0 = change counters `r32ui`, 1 = current
-/// frame `r32ui`, 2 = output `r32ui`; push `{ w, h, cut_threshold, row }` (pixels; more
-/// disagreeing pixels than that in counter row `row` is a cut).
+/// frame `r32ui`, 2 = output `r32ui`; push `{ w, h, cut_threshold, row, t, format, blocks, menu }`
+/// (more disagreeing pixels than `cut_threshold` in counter row `row` is a cut; with `menu` set, a
+/// row at least 40% still while at least 10% of the `blocks` flow blocks move a lot, counter texel
+/// `(2, 0)`, is menu-like; both show the current frame).
 pub const CUT_FIXUP: Shader =
     Shader { name: "cut_fixup", spirv: include_bytes!(concat!(env!("OUT_DIR"), "/cut_fixup.spv")), local_size: [8, 8] };
 

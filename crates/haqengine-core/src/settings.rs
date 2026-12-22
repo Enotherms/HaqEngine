@@ -53,6 +53,9 @@ pub struct Settings {
     /// Whether generated presents wait for the screen so at most one frame queues ahead
     /// (`HAQENGINE_PACING=0` or `off` turns it off; presents are still watched and timed).
     pub pacing: bool,
+    /// Whether a menu-like frame shows the current frame instead of a generated one
+    /// (`HAQENGINE_MENU=0` or `off` turns it off).
+    pub menu: bool,
     /// `HAQENGINE_EXTRA_IMAGES`: images added to the game's own count when generating, replacing
     /// the planner's choice (0 to 8; `None` keeps the planner's choice).
     pub extra_images: Option<u32>,
@@ -109,6 +112,7 @@ impl Settings {
             Some(other) => (Mode::Battery, Some(format!("unknown HAQENGINE_MODE {other:?}; using battery"))),
         };
         let pacing = !matches!(get("HAQENGINE_PACING").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0") | Some("off"));
+        let menu = !matches!(get("HAQENGINE_MENU").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0") | Some("off"));
         let (extra_images, extra_images_note) = match get("HAQENGINE_EXTRA_IMAGES") {
             None => (None, None),
             Some(v) => match v.trim().parse::<u32>() {
@@ -163,6 +167,7 @@ impl Settings {
             mode_note,
             config_notes: Vec::new(),
             pacing,
+            menu,
             extra_images,
             extra_images_note,
             measure,
@@ -348,6 +353,15 @@ mod tests {
         let s = Settings::from_lookup(env(&[("HAQENGINE_EXTRA_IMAGES", "9")]));
         assert_eq!(s.extra_images, None);
         assert!(s.notes().iter().any(|n| n.contains("HAQENGINE_EXTRA_IMAGES")), "{:?}", s.notes());
+    }
+
+    #[test]
+    fn menu_fallback_is_on_unless_turned_off() {
+        assert!(Settings::from_lookup(env(&[])).menu);
+        assert!(Settings::from_lookup(env(&[("HAQENGINE_MENU", "1")])).menu);
+        for v in ["0", "off", "OFF"] {
+            assert!(!Settings::from_lookup(env(&[("HAQENGINE_MENU", v)])).menu, "{v}");
+        }
     }
 
     #[test]

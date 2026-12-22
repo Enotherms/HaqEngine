@@ -1224,11 +1224,12 @@ fn run_battery_blends(
     prev_luma: &StorageImage,
     cur_luma: &StorageImage,
     times: &[f32],
+    menu: bool,
 ) -> Result<(Vec<BlendOutput>, f64, Image<u32>), String> {
     if times.is_empty() || times.len() > haqengine_core::MAX_GENERATED {
         return Err(format!("{} blend times", times.len()));
     }
-    let counters = gpu.create_storage_image(vk::Format::R32_UINT, 2, haqengine_core::MAX_GENERATED as u32)?;
+    let counters = gpu.create_storage_image(vk::Format::R32_UINT, 3, haqengine_core::MAX_GENERATED as u32)?;
     let tile = haqengine_core::blend::TILE;
     let tiles = gpu.create_storage_image(
         vk::Format::R32_UINT,
@@ -1246,7 +1247,13 @@ fn run_battery_blends(
         gpu.clear_u32(&tiles, 0)?;
         let pixels = prev.width * prev.height;
         let threshold = haqengine_core::frame_change::cut_threshold_pixels(pixels);
-        let mut us = 0.0;
+        let (fw, fh) = (flow_img.width, flow_img.height);
+        let mut us = gpu.run(
+            &haqengine_shaders::FLOW_STATS,
+            &[flow_img, &counters],
+            &push_bytes(&[fw.to_le_bytes(), fh.to_le_bytes()]),
+            [(fw * fh).div_ceil(64), 1],
+        )?;
         for (k, (&t, dst)) in times.iter().zip(&dsts).enumerate() {
             let row = k as u32;
             let push = push_bytes(&[
@@ -1271,6 +1278,8 @@ fn run_battery_blends(
                 row.to_le_bytes(),
                 t.to_le_bytes(),
                 f.code().to_le_bytes(),
+                (flow_img.width * flow_img.height).to_le_bytes(),
+                u32::from(menu).to_le_bytes(),
             ]);
             us +=
                 gpu.run(&haqengine_shaders::CUT_FIXUP, &[&counters, cur, dst, prev, &tiles], &fix_push, groups(prev.width, prev.height))?;
@@ -1278,7 +1287,7 @@ fn run_battery_blends(
         let c = gpu.read_u32(&counters)?;
         let mut outputs = Vec::with_capacity(times.len());
         for (k, dst) in dsts.iter().enumerate() {
-            let counts = haqengine_core::frame_change::ChangeCounts { disagree: c.data[2 * k], still: c.data[2 * k + 1], pixels };
+            let counts = haqengine_core::frame_change::ChangeCounts { disagree: c.data[3 * k], still: c.data[3 * k + 1], pixels };
             outputs.push((gpu.read_u32(dst)?, counts));
         }
         Ok((outputs, us, gpu.read_u32(&tiles)?))
@@ -1303,7 +1312,7 @@ fn run_battery_blend(
     cur_luma: &StorageImage,
     t: f32,
 ) -> Result<(Image<u32>, haqengine_core::frame_change::ChangeCounts, f64), String> {
-    let (mut outputs, us, _) = run_battery_blends(gpu, f, prev, cur, flow_img, prev_luma, cur_luma, &[t])?;
+    let (mut outputs, us, _) = run_battery_blends(gpu, f, prev, cur, flow_img, prev_luma, cur_luma, &[t], true)?;
     let (out, counts) = outputs.remove(0);
     Ok((out, counts, us))
 }
@@ -1357,9 +1366,17 @@ struct BatteryMulti {
     blend_us: f64,
 }
 
-fn battery_multi(gpu: &Gpu, f: PackedFormat, prev: &Image<Rgba8>, cur: &Image<Rgba8>, times: &[f32]) -> Result<BatteryMulti, String> {
+fn battery_multi(
+    gpu: &Gpu,
+    f: PackedFormat,
+    prev: &Image<Rgba8>,
+    cur: &Image<Rgba8>,
+    times: &[f32],
+    menu: bool,
+) -> Result<BatteryMulti, String> {
     let ((outputs, blend_us, tiles, flow, prev_luma, cur_luma), flow_us, _) = with_battery_flow(gpu, f, prev, cur, |fp, fc, flows| {
-        let (outputs, us, tiles) = run_battery_blends(gpu, f, &fp.color, &fc.color, &flows.images[0], &fp.levels[0], &fc.levels[0], times)?;
+        let (outputs, us, tiles) =
+            run_battery_blends(gpu, f, &fp.color, &fc.color, &flows.images[0], &fp.levels[0], &fc.levels[0], times, menu)?;
         Ok((outputs, us, tiles, gpu.read_rg32f(&flows.images[0])?, gpu.read_r32f(&fp.levels[0])?, gpu.read_r32f(&fc.levels[0])?))
     })?;
     Ok(BatteryMulti { outputs, tiles, flow, prev_luma, cur_luma, flow_us, blend_us })
@@ -1598,7 +1615,7 @@ fn battery_3x_parity_case(gpu: &Gpu) -> Result<CaseResult, String> {
     let mut reports = Vec::new();
     for (w, h) in [(1280u32, 800u32), (1283, 797)] {
         let pan = pan_frames(w, h, 12, -8, 1, 311);
-        let m = battery_multi(gpu, f, &pan[0], &pan[1], &THIRDS)?;
+        let m = battery_multi(gpu, f, &pan[0], &pan[1], &THIRDS, true)?;
         let (pp, cp) = (packed::to_packed(f, &pan[0]), packed::to_packed(f, &pan[1]));
         for (k, (out, counts)) in m.outputs.iter().enumerate() {
             let (expected, want) =
@@ -1622,7 +1639,7 @@ fn flash_frames(width: u32, height: u32) -> Vec<Image<Rgba8>> {
 /// Inside a region without matching motion each generated frame shows the nearer real frame.
 fn battery_fallback_case(gpu: &Gpu) -> Result<CaseResult, String> {
     let frames = flash_frames(1280, 800);
-    let m = battery_multi(gpu, BF, &frames[0], &frames[1], &THIRDS)?;
+    let m = battery_multi(gpu, BF, &frames[0], &frames[1], &THIRDS, true)?;
     let inside = |x: u32, y: u32| (568..712).contains(&x) && (328..472).contains(&y);
     let mut reports = Vec::new();
     for (k, nearer) in [&frames[0], &frames[1]].into_iter().enumerate() {
@@ -1644,7 +1661,7 @@ fn battery_edge_scenery_case(gpu: &Gpu) -> Result<CaseResult, String> {
     let mut reports = Vec::new();
     for (dx, dy, limit) in [(24i32, 0i32, 0u32), (0, -40, 1280 * 800 / 200), (60, 0, 1280 * 800 / 200)] {
         let frames = pan_frames(1280, 800, dx, dy, 1, 331);
-        let m = battery_multi(gpu, BF, &frames[0], &frames[1], &THIRDS)?;
+        let m = battery_multi(gpu, BF, &frames[0], &frames[1], &THIRDS, true)?;
         let band = 800u32.div_ceil(tile);
         for k in 0..THIRDS.len() {
             let mut own = Image::new(1280u32.div_ceil(tile), band, 0u32);
@@ -1681,7 +1698,7 @@ fn battery_fallback_parity_case(gpu: &Gpu) -> Result<CaseResult, String> {
         let frames = flash_frames(w, h);
         let (pp, cp) = (packed::to_packed(f, &frames[0]), packed::to_packed(f, &frames[1]));
         for times in [&[0.5f32][..], &THIRDS[..]] {
-            let m = battery_multi(gpu, f, &frames[0], &frames[1], times)?;
+            let m = battery_multi(gpu, f, &frames[0], &frames[1], times, true)?;
             let band = h.div_ceil(tile);
             for (k, (out, counts)) in m.outputs.iter().enumerate() {
                 let (expected, want, tiles) =
@@ -1704,10 +1721,69 @@ fn battery_fallback_parity_case(gpu: &Gpu) -> Result<CaseResult, String> {
     Ok(CaseResult { report: merge(&reports), gpu_us: 0.0, tolerance: 1.0 })
 }
 
+/// A menu-like pair: a static noise background with rows 200..600 scrolling up 74 px.
+fn menu_scene(w: u32, h: u32) -> (Image<Rgba8>, Image<Rgba8>) {
+    let prev = noise(w, h, 331);
+    let band = noise(w, h + 200, 337);
+    let mut a = prev.clone();
+    let mut b = prev;
+    for y in 200..600 {
+        for x in 0..w {
+            a.set(x, y, band.get(x, y));
+            b.set(x, y, band.get(x, y + 74));
+        }
+    }
+    (a, b)
+}
+
+fn differs_from(out: &Image<u32>, want: &Image<u32>) -> usize {
+    out.data.iter().zip(&want.data).filter(|(o, c)| o != c).count()
+}
+
+fn battery_menu_fallback_case(gpu: &Gpu) -> Result<CaseResult, String> {
+    let (a, b) = menu_scene(1280, 800);
+    let m = battery_multi(gpu, BF, &a, &b, &[0.5], true)?;
+    let want = packed::to_packed(BF, &b);
+    let (out, _) = &m.outputs[0];
+    let blocks = m.flow.width * m.flow.height;
+    let big = haqengine_core::glitch::big_blocks(&m.flow);
+    let differs = differs_from(out, &want);
+    if differs > 0 {
+        return Err(format!("{differs} pixels are not the new frame (big {big} of {blocks})"));
+    }
+    Ok(battery_result(m.blend_us))
+}
+
+fn battery_menu_off_case(gpu: &Gpu) -> Result<CaseResult, String> {
+    let (a, b) = menu_scene(1280, 800);
+    let m = battery_multi(gpu, BF, &a, &b, &[0.5], false)?;
+    let (pp, cp) = (packed::to_packed(BF, &a), packed::to_packed(BF, &b));
+    let (expected, _, _) =
+        haqengine_core::blend::battery_blend_packed_with_tiles_with_menu(BF, &pp, &cp, &m.flow, &m.prev_luma, &m.cur_luma, 0.5, false);
+    let (out, _) = &m.outputs[0];
+    if differs_from(out, &cp) < 1000 {
+        return Err("menu off still shows the new frame".to_string());
+    }
+    Ok(CaseResult { report: packed::compare_packed(BF, &expected, out, 1.0), gpu_us: m.blend_us, tolerance: 1.0 })
+}
+
+fn battery_3x_menu_case(gpu: &Gpu) -> Result<CaseResult, String> {
+    let (a, b) = menu_scene(1280, 800);
+    let m = battery_multi(gpu, BF, &a, &b, &THIRDS, true)?;
+    let want = packed::to_packed(BF, &b);
+    for (k, (out, _)) in m.outputs.iter().enumerate() {
+        let differs = differs_from(out, &want);
+        if differs > 0 {
+            return Err(format!("output {k}: {differs} pixels are not the new frame"));
+        }
+    }
+    Ok(battery_result(m.blend_us))
+}
+
 fn battery_3x_cut_case(gpu: &Gpu) -> Result<CaseResult, String> {
     let a = pan_frames(1280, 800, 12, -8, 1, 271).remove(0);
     let b = gradient(1280, 800);
-    let m = battery_multi(gpu, BF, &a, &b, &THIRDS)?;
+    let m = battery_multi(gpu, BF, &a, &b, &THIRDS, true)?;
     let want = packed::to_packed(BF, &b);
     for (k, (out, counts)) in m.outputs.iter().enumerate() {
         if !haqengine_core::frame_change::is_cut(counts) {
@@ -1723,8 +1799,8 @@ fn battery_3x_cut_case(gpu: &Gpu) -> Result<CaseResult, String> {
 
 fn battery_3x_rows_case(gpu: &Gpu) -> Result<CaseResult, String> {
     let pan = pan_frames(1280, 800, 12, -8, 1, 321);
-    let one = battery_multi(gpu, BF, &pan[0], &pan[1], &THIRDS[..1])?;
-    let two = battery_multi(gpu, BF, &pan[0], &pan[1], &THIRDS)?;
+    let one = battery_multi(gpu, BF, &pan[0], &pan[1], &THIRDS[..1], true)?;
+    let two = battery_multi(gpu, BF, &pan[0], &pan[1], &THIRDS, true)?;
     if one.outputs[0].1 != two.outputs[0].1 {
         return Err(format!("row 0 changed by a second blend: {:?} vs {:?}", one.outputs[0].1, two.outputs[0].1));
     }
@@ -1733,8 +1809,8 @@ fn battery_3x_rows_case(gpu: &Gpu) -> Result<CaseResult, String> {
 
 fn battery_3x_total_case(gpu: &Gpu) -> Result<CaseResult, String> {
     let pan = pan_frames(1280, 800, 12, -8, 1, 331);
-    let two = battery_multi(gpu, BF, &pan[0], &pan[1], &[0.5])?;
-    let three = battery_multi(gpu, BF, &pan[0], &pan[1], &THIRDS)?;
+    let two = battery_multi(gpu, BF, &pan[0], &pan[1], &[0.5], true)?;
+    let three = battery_multi(gpu, BF, &pan[0], &pan[1], &THIRDS, true)?;
     println!(
         "      battery 2x total {:.0} us, 3x total {:.0} us (budget 3500 us)",
         two.flow_us + two.blend_us,
@@ -2182,6 +2258,9 @@ pub fn all_cases(self_test_fail: bool) -> Vec<Case> {
         case("battery cut takes the new frame", battery_cut_case),
         case("battery 3x outputs match CPU", battery_3x_parity_case),
         case("battery 3x cut takes the new frame in both outputs", battery_3x_cut_case),
+        case("battery menu takes the new frame", battery_menu_fallback_case),
+        case("battery menu off keeps the generated frame", battery_menu_off_case),
+        case("battery 3x menu takes the new frame in both outputs", battery_3x_menu_case),
         case("battery 3x rows stay separate", battery_3x_rows_case),
         case("battery 3x pipeline total", battery_3x_total_case),
         case("battery cut flash is not a cut", battery_flash_case),
@@ -2294,6 +2373,9 @@ mod tests {
             "glitch count matches CPU",
             "glitch count is zero on a still frame",
             "flow stats count big blocks",
+            "battery menu takes the new frame",
+            "battery menu off keeps the generated frame",
+            "battery 3x menu takes the new frame in both outputs",
         ] {
             assert!(names.contains(&required), "missing case {required}");
         }

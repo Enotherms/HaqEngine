@@ -13,7 +13,7 @@ use ash::vk::Handle;
 use haqengine_core::cadence::Ladder;
 use haqengine_core::frame_cap::FrameCap;
 use haqengine_core::frame_change::{ChangeCounts, StillBuckets, StillDetector, is_cut};
-use haqengine_core::glitch::{Capture, CaptureStep, GlitchWindow, MenuWindow, SnapshotGate};
+use haqengine_core::glitch::{Capture, CaptureStep, GlitchWindow, MenuWindow, SnapshotGate, menu_like_counts};
 use haqengine_core::load_cap::{LoadCap, RateMeter};
 use haqengine_core::pacing::pace_target;
 use haqengine_core::{FrameStats, MAX_GENERATED, Mode, PackedFormat, should_log};
@@ -150,6 +150,8 @@ pub struct GenState {
     pub frames: u64,
     /// Cuts seen and still presents since the last log line.
     pub window_cuts: u64,
+    /// Frames the menu fallback showed as the current frame since the last log line.
+    pub window_menu_frames: u64,
     pub window_still: u64,
     /// How still each frame was since the last log line.
     pub window_buckets: StillBuckets,
@@ -263,6 +265,7 @@ impl FrameGen {
                 slot_frames: Vec::new(),
                 frames: 0,
                 window_cuts: 0,
+                window_menu_frames: 0,
                 window_still: 0,
                 window_buckets: StillBuckets::default(),
                 window_glitches: GlitchWindow::default(),
@@ -784,8 +787,13 @@ impl FrameGen {
             if let Some(g) = glitches {
                 st.window_glitches.add(g, c.pixels);
             }
-            if let Some(big) = battery.take_big_share(slot_index) {
-                st.window_menu.add(c.still, c.pixels, big);
+            if let Some((big, blocks)) = battery.big(slot_index) {
+                if crate::state::SETTINGS.menu && !is_cut(&c) && menu_like_counts(c.still, c.pixels, big, blocks) {
+                    st.window_menu_frames += 1;
+                }
+                if DUMP_DIR.is_some() {
+                    st.window_menu.add(c.still, c.pixels, big as f32 / blocks.max(1) as f32);
+                }
             }
             if let (Some(dir), Some(cap)) = (DUMP_DIR.as_ref(), st.capture.as_mut()) {
                 if battery.staged_slot_is(slot_index) {
@@ -1195,7 +1203,17 @@ fn note_queued(st: &mut GenState, r: vk::Result, present_id: u64, real_start: Op
 fn record(st: &mut GenState, id: u64, start: Instant, generated: u64, skipped: bool) {
     let now = Instant::now();
     let GenState {
-        stats: s, quality: q, battery: bat, window_cuts, window_still, window_buckets, window_glitches, window_menu, watch, ..
+        stats: s,
+        quality: q,
+        battery: bat,
+        window_cuts,
+        window_menu_frames,
+        window_still,
+        window_buckets,
+        window_glitches,
+        window_menu,
+        watch,
+        ..
     } = st;
     s.real += 1;
     s.generated += generated;
@@ -1223,8 +1241,10 @@ fn record(st: &mut GenState, id: u64, start: Instant, generated: u64, skipped: b
                 .unwrap_or_default();
             let quality = if bat.is_some() {
                 let debug = DUMP_DIR.is_some().then_some((&*window_glitches, &*window_menu));
-                let c = change_suffix(*window_cuts, *window_still, window_buckets, debug);
+                let menu = crate::state::SETTINGS.menu.then_some(*window_menu_frames);
+                let c = change_suffix(*window_cuts, menu, *window_still, window_buckets, debug);
                 *window_cuts = 0;
+                *window_menu_frames = 0;
                 *window_still = 0;
                 window_buckets.clear();
                 window_glitches.clear();
@@ -1319,10 +1339,18 @@ pub fn out_fps(real_fps: f32, real: u64, generated: u64) -> f32 {
     if real == 0 { real_fps } else { real_fps * (real + generated) as f32 / real as f32 }
 }
 
-/// The log line's change fields, with the glitch shares and menu-like counts when snapshots are on.
-pub fn change_suffix(cuts: u64, still: u64, buckets: &StillBuckets, debug: Option<(&GlitchWindow, &MenuWindow)>) -> String {
+/// The log line's change fields: cuts, menu fallbacks (when on), still frames and buckets, with the
+/// glitch shares and menu-like detail when snapshots are on.
+pub fn change_suffix(
+    cuts: u64,
+    menu: Option<u64>,
+    still: u64,
+    buckets: &StillBuckets,
+    debug: Option<(&GlitchWindow, &MenuWindow)>,
+) -> String {
+    let menu = menu.map(|n| format!(", menu {n}")).unwrap_or_default();
     let debug = debug.map(|(g, m)| format!("{g}{m}")).unwrap_or_default();
-    format!(", cuts {cuts}, still {still}, {buckets}{debug}")
+    format!(", cuts {cuts}{menu}, still {still}, {buckets}{debug}")
 }
 
 /// Whether a frame recorded now is copied for an armed capture: only when it shows generated
@@ -1480,15 +1508,18 @@ mod tests {
     fn log_line_shows_cuts_and_still() {
         let mut b = StillBuckets::default();
         b.add(&ChangeCounts { disagree: 0, still: 90, pixels: 100 });
-        assert_eq!(change_suffix(3, 41, &b, None), ", cuts 3, still 41, still% <50 0, <75 0, <85 0, <99.5 1, rest 0");
-        assert_eq!(change_suffix(0, 0, &StillBuckets::default(), None), ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0");
+        assert_eq!(change_suffix(3, Some(2), 41, &b, None), ", cuts 3, menu 2, still 41, still% <50 0, <75 0, <85 0, <99.5 1, rest 0");
+        assert_eq!(
+            change_suffix(0, None, 0, &StillBuckets::default(), None),
+            ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0"
+        );
         let mut g = GlitchWindow::default();
         g.add(310, 100_000);
         let mut m = MenuWindow::default();
         m.add(608, 1000, 0.25);
         assert_eq!(
-            change_suffix(0, 0, &StillBuckets::default(), Some((&g, &m))),
-            ", cuts 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0, glitch max 0.31%, over 1, menu-like 1, still-heavy 1 big max 25.0%"
+            change_suffix(0, Some(0), 0, &StillBuckets::default(), Some((&g, &m))),
+            ", cuts 0, menu 0, still 0, still% <50 0, <75 0, <85 0, <99.5 0, rest 0, glitch max 0.31%, over 1, menu-like 1, still-heavy 1 big max 25.0%"
         );
     }
 
