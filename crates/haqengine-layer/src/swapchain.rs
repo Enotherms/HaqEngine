@@ -264,7 +264,7 @@ unsafe fn create_swapchain_inner(
                 data.quality.is_ok(),
                 multiplier(),
             );
-            plan_swapchain_with(ci, &caps, m, device_can_transfer(&data), game_modes, None)
+            plan_swapchain_with(ci, &caps, m, device_can_transfer(&data), game_modes, crate::state::SETTINGS.extra_images)
         })
     });
     let mut planned = *ci;

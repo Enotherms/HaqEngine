@@ -53,6 +53,11 @@ pub struct Settings {
     /// Whether generated presents wait for the screen so at most one frame queues ahead
     /// (`HAQENGINE_PACING=0` or `off` turns it off; presents are still watched and timed).
     pub pacing: bool,
+    /// `HAQENGINE_EXTRA_IMAGES`: images added to the game's own count when generating, replacing
+    /// the planner's choice (0 to 8; `None` keeps the planner's choice).
+    pub extra_images: Option<u32>,
+    /// Set when `HAQENGINE_EXTRA_IMAGES` held an unusable value.
+    pub extra_images_note: Option<String>,
     /// Measure-only mode (`HAQENGINE_MEASURE=1`): every present passes through untouched and the
     /// real frame rate is logged, so a game can be measured while another engine generates.
     pub measure: bool,
@@ -104,6 +109,13 @@ impl Settings {
             Some(other) => (Mode::Battery, Some(format!("unknown HAQENGINE_MODE {other:?}; using battery"))),
         };
         let pacing = !matches!(get("HAQENGINE_PACING").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0") | Some("off"));
+        let (extra_images, extra_images_note) = match get("HAQENGINE_EXTRA_IMAGES") {
+            None => (None, None),
+            Some(v) => match v.trim().parse::<u32>() {
+                Ok(n @ 0..=8) => (Some(n), None),
+                _ => (None, Some(format!("unknown HAQENGINE_EXTRA_IMAGES {v:?}; using the default"))),
+            },
+        };
         let measure =
             matches!(get("HAQENGINE_MEASURE").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("on") | Some("true"));
         let measure_note = measure_note(measure, multiplier);
@@ -151,6 +163,8 @@ impl Settings {
             mode_note,
             config_notes: Vec::new(),
             pacing,
+            extra_images,
+            extra_images_note,
             measure,
             measure_note,
             timing,
@@ -212,6 +226,7 @@ impl Settings {
             .chain(self.measure_note.iter())
             .chain(self.cadence_note.iter())
             .chain(self.cap_note.iter())
+            .chain(self.extra_images_note.iter())
             .chain(self.load_cap_note.iter())
             .chain(self.config_notes.iter())
             .cloned()
@@ -323,6 +338,16 @@ mod tests {
         assert!(s.measure);
         assert!(s.notes().iter().any(|n| n.contains("measuring only")), "{:?}", s.notes());
         assert!(Settings::from_lookup(env(&[("HAQENGINE_MEASURE", "1")])).notes().is_empty());
+    }
+
+    #[test]
+    fn extra_images_reads_a_small_count() {
+        assert_eq!(Settings::from_lookup(env(&[])).extra_images, None);
+        assert_eq!(Settings::from_lookup(env(&[("HAQENGINE_EXTRA_IMAGES", "1")])).extra_images, Some(1));
+        assert_eq!(Settings::from_lookup(env(&[("HAQENGINE_EXTRA_IMAGES", " 0 ")])).extra_images, Some(0));
+        let s = Settings::from_lookup(env(&[("HAQENGINE_EXTRA_IMAGES", "9")]));
+        assert_eq!(s.extra_images, None);
+        assert!(s.notes().iter().any(|n| n.contains("HAQENGINE_EXTRA_IMAGES")), "{:?}", s.notes());
     }
 
     #[test]
