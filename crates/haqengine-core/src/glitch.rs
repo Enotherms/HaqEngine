@@ -103,6 +103,62 @@ impl Capture {
     }
 }
 
+/// Where each saved image sits in the staging buffer a snapshot is copied into.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StagingLayout {
+    /// `(file name, byte offset, byte length)` for prev, cur, out (packed u32) and flow (rg32f).
+    pub parts: [(&'static str, u64, u64); 4],
+    /// Bytes the whole buffer needs.
+    pub size: u64,
+}
+
+/// The staging layout for a `w`×`h` frame with a `flow_w`×`flow_h` level-0 flow, back to back.
+pub fn staging_layout(w: u32, h: u32, flow_w: u32, flow_h: u32) -> StagingLayout {
+    let px = w as u64 * h as u64 * 4;
+    let flow = flow_w as u64 * flow_h as u64 * 8;
+    StagingLayout { parts: [("prev", 0, px), ("cur", px, px), ("out", 2 * px, px), ("flow", 3 * px, flow)], size: 3 * px + flow }
+}
+
+/// Who owns the staging buffer: free, holding the frame of one slot until its count is read, or
+/// being written to disk.
+#[derive(Debug, Default)]
+pub struct Staging {
+    held: Option<usize>,
+    writing: bool,
+}
+
+impl Staging {
+    /// The GPU may copy a new frame into the buffer.
+    pub fn can_stage(&self) -> bool {
+        self.held.is_none() && !self.writing
+    }
+
+    /// The frame recorded for `slot` was copied into the buffer.
+    pub fn staged(&mut self, slot: usize) {
+        self.held = Some(slot);
+    }
+
+    /// The buffer holds the frame of `slot`.
+    pub fn holds(&self, slot: usize) -> bool {
+        self.held == Some(slot)
+    }
+
+    /// The held frame is not wanted.
+    pub fn release(&mut self) {
+        self.held = None;
+    }
+
+    /// The held frame is being written; the buffer stays busy until `written`.
+    pub fn start_writing(&mut self) {
+        self.held = None;
+        self.writing = true;
+    }
+
+    pub fn written(&mut self) {
+        self.writing = false;
+    }
+}
+
 /// Glitch counts over one log window.
 #[derive(Debug, Default)]
 pub struct GlitchWindow {
@@ -226,5 +282,48 @@ mod tests {
         assert_eq!(w.to_string(), ", glitch max 0.31%, over 1");
         w.clear();
         assert_eq!(w.to_string(), ", glitch max 0.00%, over 0");
+    }
+
+    #[test]
+    fn staging_layout_matches_dump_files() {
+        let l = staging_layout(1281, 801, 81, 51);
+        let px = 1281 * 801 * 4;
+        assert_eq!(l.parts, [("prev", 0, px), ("cur", px, px), ("out", 2 * px, px), ("flow", 3 * px, 81 * 51 * 8)]);
+        assert_eq!(l.size, 3 * px + 81 * 51 * 8);
+    }
+
+    #[test]
+    fn only_the_staged_slot_is_judged() {
+        let mut s = Staging::default();
+        assert!(s.can_stage());
+        s.staged(1);
+        assert!(!s.can_stage());
+        assert!(!s.holds(0));
+        assert!(s.holds(1));
+    }
+
+    #[test]
+    fn nothing_is_staged_without_interpolation() {
+        let s = Staging::default();
+        assert!(!s.holds(0) && !s.holds(1));
+    }
+
+    #[test]
+    fn staging_is_busy_until_the_writer_ends() {
+        let mut s = Staging::default();
+        s.staged(0);
+        s.start_writing();
+        assert!(!s.holds(0));
+        assert!(!s.can_stage());
+        s.written();
+        assert!(s.can_stage());
+    }
+
+    #[test]
+    fn a_released_slot_frees_the_staging() {
+        let mut s = Staging::default();
+        s.staged(2);
+        s.release();
+        assert!(s.can_stage() && !s.holds(2));
     }
 }
