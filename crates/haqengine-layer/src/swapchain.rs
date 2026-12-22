@@ -264,7 +264,7 @@ unsafe fn create_swapchain_inner(
                 data.quality.is_ok(),
                 multiplier(),
             );
-            plan_swapchain_with(ci, &caps, m, device_can_transfer(&data), game_modes)
+            plan_swapchain_with(ci, &caps, m, device_can_transfer(&data), game_modes, None)
         })
     });
     let mut planned = *ci;
@@ -581,7 +581,7 @@ mod tests {
         assert_eq!(result, vk::Result::SUCCESS);
         let (min, usage, mode) = CAPTURED.lock().unwrap().take().unwrap();
         assert_eq!(mode, vk::PresentModeKHR::FIFO);
-        assert_eq!(min, 4);
+        assert_eq!(min, 3);
         assert!(usage.contains(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST));
         let framegen = info.unwrap().framegen.as_ref().map(|g| g.images.len());
         assert_eq!(framegen, Some(2));
