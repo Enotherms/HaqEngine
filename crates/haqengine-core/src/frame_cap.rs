@@ -28,6 +28,13 @@ impl FrameCap {
         self.interval = interval(fps);
     }
 
+    /// Moves the pending deadline later, so the screen has less queued ahead of the next frame.
+    pub fn delay(&mut self, by: Duration) {
+        if let Some(next) = self.next.as_mut() {
+            *next += by;
+        }
+    }
+
     /// How long to hold the frame arriving at `now`, and moves the deadline on.
     pub fn wait(&mut self, now: Instant) -> Duration {
         let Some(next) = self.next else {
@@ -41,6 +48,17 @@ impl FrameCap {
         self.next = Some(next + self.interval);
         next.saturating_duration_since(now)
     }
+}
+
+/// A wait for the screen this short is left alone.
+const SCREEN_WAIT_SLACK: Duration = Duration::from_millis(2);
+const MAX_DRAIN_STEP: Duration = Duration::from_millis(1);
+
+/// How much later to make the next deadline after waiting `acquire_wait` for a free image: a
+/// quarter of the excess over the slack, one millisecond at most. It never moves a deadline
+/// earlier, so the frame rate cannot rise above the cap.
+pub fn drain_delay(acquire_wait: Duration) -> Duration {
+    (acquire_wait.saturating_sub(SCREEN_WAIT_SLACK) / 4).min(MAX_DRAIN_STEP)
 }
 
 fn interval(fps: u32) -> Duration {
@@ -57,6 +75,30 @@ mod tests {
 
     fn close(a: Duration, b: Duration) -> bool {
         a.abs_diff(b) < Duration::from_micros(2)
+    }
+
+    #[test]
+    fn delay_moves_the_pending_deadline() {
+        let t0 = Instant::now();
+        let mut c = FrameCap::new(50);
+        c.delay(ms(5.0));
+        assert_eq!(c.wait(t0), Duration::ZERO, "no deadline yet to move");
+        c.delay(ms(3.0));
+        let w = c.wait(t0 + ms(10.0));
+        assert!(close(w, ms(13.0)), "{w:?}");
+    }
+
+    #[test]
+    fn short_screen_waits_do_not_delay_the_cap() {
+        assert_eq!(drain_delay(ms(0.0)), Duration::ZERO);
+        assert_eq!(drain_delay(ms(2.0)), Duration::ZERO);
+    }
+
+    #[test]
+    fn long_screen_waits_delay_the_cap_in_small_steps() {
+        assert!(close(drain_delay(ms(4.0)), ms(0.5)));
+        assert!(close(drain_delay(ms(10.0)), ms(1.0)));
+        assert!(close(drain_delay(ms(100.0)), ms(1.0)));
     }
 
     #[test]

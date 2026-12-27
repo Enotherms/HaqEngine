@@ -66,6 +66,9 @@ pub struct Settings {
     pub measure: bool,
     /// Set when measure-only mode overrides a requested multiplier.
     pub measure_note: Option<String>,
+    /// `HAQENGINE_LOW_LATENCY=1`: with a cap, wait after presenting instead of before, so the
+    /// game starts its next frame later.
+    pub low_latency: bool,
     /// `HAQENGINE_TIMING=1`: log Battery's GPU time per phase.
     pub timing: bool,
     /// `HAQENGINE_CADENCE`: fixed (default) or auto.
@@ -123,6 +126,8 @@ impl Settings {
         let measure =
             matches!(get("HAQENGINE_MEASURE").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("on") | Some("true"));
         let measure_note = measure_note(measure, multiplier);
+        let low_latency =
+            matches!(get("HAQENGINE_LOW_LATENCY").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("on") | Some("true"));
         let timing =
             matches!(get("HAQENGINE_TIMING").map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1") | Some("on") | Some("true"));
         let mut cadence_note = None;
@@ -172,6 +177,7 @@ impl Settings {
             extra_images_note,
             measure,
             measure_note,
+            low_latency,
             timing,
             cadence,
             refresh,
@@ -308,6 +314,14 @@ mod tests {
         for v in ["0", "9", "x", "", "-2"] {
             assert_eq!(Settings::from_lookup(env(&[("HAQENGINE_MULTIPLIER", v)])).multiplier, 1, "{v}");
         }
+    }
+
+    #[test]
+    fn low_latency_is_off_unless_asked_for() {
+        assert!(!Settings::from_lookup(env(&[])).low_latency);
+        assert!(!Settings::from_lookup(env(&[("HAQENGINE_LOW_LATENCY", "0")])).low_latency);
+        assert!(Settings::from_lookup(env(&[("HAQENGINE_LOW_LATENCY", "1")])).low_latency);
+        assert!(Settings::from_lookup(env(&[("HAQENGINE_LOW_LATENCY", "on")])).low_latency);
     }
 
     #[test]

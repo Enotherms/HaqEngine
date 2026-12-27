@@ -11,7 +11,7 @@ use crate::state::{DeviceData, LOG};
 use ash::vk;
 use ash::vk::Handle;
 use haqengine_core::cadence::Ladder;
-use haqengine_core::frame_cap::FrameCap;
+use haqengine_core::frame_cap::{FrameCap, drain_delay};
 use haqengine_core::frame_change::{ChangeCounts, StillBuckets, StillDetector, is_cut};
 use haqengine_core::glitch::{Capture, CaptureStep, GlitchWindow, MenuWindow, SnapshotGate, menu_like_counts};
 use haqengine_core::load_cap::{LoadCap, RateMeter};
@@ -185,6 +185,10 @@ pub struct GenState {
     pub cadence_off_logged: bool,
     /// Holds real frames to the engine cap while one is set.
     pub engine_cap: Option<FrameCap>,
+    /// The cap still to be held once the current present returns (low latency; 0 is none).
+    pub hold_after_cap: u32,
+    /// How long the cap slept after the last present.
+    pub slept_after: std::time::Duration,
     /// Lowers the cap while the GPU is saturated, when `load_cap` is set.
     pub load_cap: Option<LoadCap>,
     /// The load cap last logged.
@@ -283,6 +287,8 @@ impl FrameGen {
                 ladder: None,
                 cadence_off_logged: false,
                 engine_cap: None,
+                hold_after_cap: 0,
+                slept_after: std::time::Duration::ZERO,
                 load_cap: None,
                 load_cap_shown: None,
                 load_cap_off_logged: false,
@@ -545,6 +551,28 @@ impl FrameGen {
     /// `pi` must be a valid present for `queue`, and `device` the live device owning the swapchain.
     pub unsafe fn present(&self, id: u64, device: &DeviceData, queue: vk::Queue, pi: &vk::PresentInfoKHR, start: Instant) -> vk::Result {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let result = self.present_frame(&mut st, id, device, queue, pi, start);
+        let cap = std::mem::take(&mut st.hold_after_cap);
+        st.slept_after = std::time::Duration::ZERO;
+        if cap > 0 {
+            let before = Instant::now();
+            crate::frame_limits::hold_to_cap(&mut st, id, cap, before);
+            st.slept_after = before.elapsed();
+        }
+        result
+    }
+
+    /// # Safety
+    /// As for [`FrameGen::present`].
+    unsafe fn present_frame(
+        &self,
+        st: &mut GenState,
+        id: u64,
+        device: &DeviceData,
+        queue: vk::Queue,
+        pi: &vk::PresentInfoKHR,
+        start: Instant,
+    ) -> vk::Result {
         let next_present = device.swapchain.queue_present_khr;
         let pass = |st: &mut GenState, skipped: bool| {
             if let Some(b) = st.battery.as_mut() {
@@ -559,28 +587,34 @@ impl FrameGen {
         };
         let (generation, live) = crate::state::live();
         if generation != st.seen_generation {
-            self.apply_live(&mut st, id, device, generation, live);
+            self.apply_live(st, id, device, generation, live);
         }
-        crate::frame_limits::cadence_step(&mut st, id, start, live, self.multiplier);
+        crate::frame_limits::cadence_step(st, id, start, live, self.multiplier);
         st.rate.frame(start);
-        let cap = crate::frame_limits::cap_now(&mut st, id, start, live);
-        let start = crate::frame_limits::hold_to_cap(&mut st, id, cap, start);
+        let cap = crate::frame_limits::cap_now(st, id, start, live);
+        let low_latency = crate::state::SETTINGS.low_latency;
+        let start = if crate::frame_limits::holds_after_present(low_latency, cap) {
+            st.hold_after_cap = cap;
+            start
+        } else {
+            crate::frame_limits::hold_to_cap(st, id, cap, start)
+        };
         if st.live_multiplier < 2 {
-            return pass(&mut st, false);
+            return pass(st, false);
         }
         if pi.wait_semaphore_count as usize > MAX_WAITS {
-            return pass(&mut st, true);
+            return pass(st, true);
         }
         let family = match QUEUES.get(queue.as_raw() as usize) {
             Some(q) if queue_can_transfer(queue) => q.family,
             _ => {
                 self.disable(id, "present queue cannot transfer", vk::Result::ERROR_FEATURE_NOT_PRESENT);
-                return pass(&mut st, false);
+                return pass(st, false);
             }
         };
-        if let Err(e) = self.ensure_ready(&mut st, device, family) {
+        if let Err(e) = self.ensure_ready(st, device, family) {
             self.disable(id, "creating copy resources", e);
-            return pass(&mut st, false);
+            return pass(st, false);
         }
         let slot_index = st.next % st.ready.as_ref().expect("ensure_ready succeeded").slots.len();
         let slot = {
@@ -597,20 +631,20 @@ impl FrameGen {
         }
         match waited {
             Ok(()) => {}
-            Err(vk::Result::TIMEOUT) => return pass(&mut st, true),
+            Err(vk::Result::TIMEOUT) => return pass(st, true),
             Err(e) => {
                 self.disable(id, "waiting for a copy", e);
-                return pass(&mut st, false);
+                return pass(st, false);
             }
         }
-        read_gpu_time(&mut st, d, slot_index);
+        read_gpu_time(st, d, slot_index);
         let swapchain = *pi.p_swapchains;
         let game_index = *pi.p_image_indices;
-        if self.still_screen(&mut st, d, slot_index) {
-            return self.present_still(&mut st, id, device, queue, pi, slot, slot_index, game_index, start);
+        if self.still_screen(st, d, slot_index) {
+            return self.present_still(st, id, device, queue, pi, slot, slot_index, game_index, start);
         }
-        let mut count = self.generated_now(&st);
-        let tag = self.pacing_ready(&mut st, id, device, swapchain, pi);
+        let mut count = self.generated_now(st);
+        let tag = self.pacing_ready(st, id, device, swapchain, pi);
         if tag && crate::state::SETTINGS.pacing {
             if let (Some(target), Some(w)) = (pace_target(st.last_present_id), st.watch.as_ref()) {
                 let waited = w.wait_shown(target, PACE_TIMEOUT);
@@ -618,7 +652,7 @@ impl FrameGen {
             }
         }
         let mut spares = [0u32; MAX_GENERATED];
-        let acquire_clock = stage_clock();
+        let acquire_clock = (crate::state::SETTINGS.timing || low_latency).then(Instant::now);
         for k in 0..count {
             let r = (device.swapchain.acquire_next_image_khr)(
                 d.handle(),
@@ -630,10 +664,10 @@ impl FrameGen {
             );
             match acquire_outcome(r, spares[k]) {
                 AcquireAction::Generate(i) => spares[k] = i,
-                AcquireAction::SkipThisFrame if k == 0 => return pass(&mut st, true),
+                AcquireAction::SkipThisFrame if k == 0 => return pass(st, true),
                 AcquireAction::Disable if k == 0 => {
                     self.disable(id, "acquiring a spare image", r);
-                    return pass(&mut st, false);
+                    return pass(st, false);
                 }
                 AcquireAction::SkipThisFrame => {
                     count = k;
@@ -641,12 +675,20 @@ impl FrameGen {
                 }
                 AcquireAction::Disable => {
                     self.disable(id, "acquiring a spare image", r);
-                    return self.give_back(&mut st, device, queue, pi, swapchain, &spares[..k], &slot.acquired[..k], id, start, false);
+                    return self.give_back(st, device, queue, pi, swapchain, &spares[..k], &slot.acquired[..k], id, start, false);
                 }
             }
         }
         if let Some(t) = acquire_clock {
-            st.stats.stages.acquire.push(micros(t.elapsed()));
+            let waited = t.elapsed();
+            if crate::state::SETTINGS.timing {
+                st.stats.stages.acquire.push(micros(waited));
+            }
+            if low_latency {
+                if let Some(cap) = st.engine_cap.as_mut() {
+                    cap.delay(drain_delay(waited));
+                }
+            }
         }
         let spares = &spares[..count];
         let acquired = &slot.acquired[..count];
@@ -660,13 +702,13 @@ impl FrameGen {
         }
         let Some(&game_image) = self.images.get(game_index as usize).filter(|_| in_range) else {
             self.disable(id, "image index out of range", vk::Result::ERROR_UNKNOWN);
-            return self.give_back(&mut st, device, queue, pi, swapchain, spares, acquired, id, start, false);
+            return self.give_back(st, device, queue, pi, swapchain, spares, acquired, id, start, false);
         };
-        let recorded = match self.record_frame(&mut st, id, device, slot.cmd, slot_index, game_image, &spare_images[..count]) {
+        let recorded = match self.record_frame(st, id, device, slot.cmd, slot_index, game_image, &spare_images[..count]) {
             Ok(b) => b,
             Err(e) => {
                 self.disable(id, "recording the frame", e);
-                return self.give_back(&mut st, device, queue, pi, swapchain, spares, acquired, id, start, false);
+                return self.give_back(st, device, queue, pi, swapchain, spares, acquired, id, start, false);
             }
         };
         let mut waits = [vk::Semaphore::null(); MAX_WAITS + MAX_GENERATED];
@@ -681,7 +723,7 @@ impl FrameGen {
             ready_sems.and_then(|sems| present_semaphore_indices(sems.len(), spares, game_index).map(|i| (i, sems)))
         else {
             self.disable(id, "present semaphores for the images", vk::Result::ERROR_UNKNOWN);
-            return self.give_back(&mut st, device, queue, pi, swapchain, spares, acquired, id, start, false);
+            return self.give_back(st, device, queue, pi, swapchain, spares, acquired, id, start, false);
         };
         let mut signals = [vk::Semaphore::null(); MAX_GENERATED + 1];
         for k in 0..=count {
@@ -695,17 +737,17 @@ impl FrameGen {
             .signal_semaphores(&signals[..=count]);
         if let Err(e) = d.reset_fences(&[slot.fence]) {
             self.disable(id, "resetting a fence", e);
-            return self.give_back(&mut st, device, queue, pi, swapchain, spares, acquired, id, start, false);
+            return self.give_back(st, device, queue, pi, swapchain, spares, acquired, id, start, false);
         }
         if let Err(e) = d.queue_submit(queue, &[submit], slot.fence) {
             let _ = d.queue_submit(queue, &[], slot.fence);
             self.disable(id, "submitting the copy", e);
-            return self.give_back(&mut st, device, queue, pi, swapchain, spares, acquired, id, start, false);
+            return self.give_back(st, device, queue, pi, swapchain, spares, acquired, id, start, false);
         }
         if let Some(ready) = st.ready.as_mut() {
             ready.stamped[slot_index] = ready.queries != vk::QueryPool::null();
         }
-        note_slot_frame(&mut st, slot_index);
+        note_slot_frame(st, slot_index);
         if recorded == Recorded::Quality {
             if let Some(q) = st.quality.as_mut() {
                 q.submitted();
@@ -746,7 +788,7 @@ impl FrameGen {
             }
             let r = next_present(queue, &present);
             if tag {
-                note_queued(&mut st, r, ids[k], None);
+                note_queued(st, r, ids[k], None);
             }
             result = combine_present_results(result, r);
         }
@@ -765,9 +807,9 @@ impl FrameGen {
         }
         if tag {
             let resumed = st.stats.last_present;
-            note_queued(&mut st, r_real, ids[count], resumed);
+            note_queued(st, r_real, ids[count], resumed);
         }
-        record(&mut st, id, start, count as u64, false);
+        record(st, id, start, count as u64, false);
         combine_present_results(result, r_real)
     }
 

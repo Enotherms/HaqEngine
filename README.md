@@ -6,7 +6,7 @@ It is tuned for the Deck's GPU: the default Battery mode costs about 2 ms of GPU
 
 ## Status
 
-Version 0.2.4, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in SteamOS gaming mode with Wuthering Waves, Monster Hunter Wilds and Arknights: Endfield through Proton. Other Vulkan games, including DirectX games running through DXVK or vkd3d-proton, should work but are untested.
+Version 0.2.5, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in SteamOS gaming mode with Wuthering Waves, Monster Hunter Wilds and Arknights: Endfield through Proton. Other Vulkan games, including DirectX games running through DXVK or vkd3d-proton, should work but are untested.
 
 ## Install
 
@@ -21,8 +21,8 @@ Version 0.2.4, experimental. Tested on the Steam Deck OLED (RADV VANGOGH) in Ste
 On the Deck, in desktop mode or over SSH:
 
 ```sh
-tar -xzf haqengine-0.2.4-x86_64-linux.tar.gz
-sh haqengine-0.2.4-x86_64-linux/install.sh
+tar -xzf haqengine-0.2.5-x86_64-linux.tar.gz
+sh haqengine-0.2.5-x86_64-linux/install.sh
 ```
 
 This copies `libhaqengine.so` to `~/.local/lib` and writes the layer manifest to `~/.local/share/vulkan/implicit_layer.d/haqengine.json`. Nothing outside your home folder is touched. `uninstall.sh` removes both files.
@@ -66,6 +66,7 @@ If a game cannot hold its cap, lower the cap rather than raising the multiplier.
 | `HAQENGINE_TIMING` | `1` logs GPU time per phase and where each present's time goes | off |
 | `HAQENGINE_MEASURE` | `1` measures frame rate without generating | off |
 | `HAQENGINE_CAP` | `10` to `240`: HaqEngine holds the game's real frame rate to this cap; `0` is off | off |
+| `HAQENGINE_LOW_LATENCY` | `1`: with a cap, HaqEngine waits after showing a frame instead of before, so the game starts the next one later. It also eases the cap back while frames queue for the screen. Uneven game frame times show more | off |
 | `HAQENGINE_CADENCE` | `auto` starts at 2x and steps up to `HAQENGINE_MULTIPLIER` only while the game cannot hold refresh ÷ multiplier; `fixed` always uses the multiplier | `fixed` |
 | `HAQENGINE_REFRESH` | `20` to `240`: the display refresh for `auto`, when HaqEngine cannot measure it (games that set their own present ids) | measured |
 | `HAQENGINE_LOAD_CAP` | `50` to `98`: lowers the cap slowly while the GPU stays busier than this percent; `0` is off | off |

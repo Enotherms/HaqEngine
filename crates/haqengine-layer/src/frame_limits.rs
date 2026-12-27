@@ -7,7 +7,7 @@ use haqengine_core::config::Live;
 use haqengine_core::frame_cap::FrameCap;
 use haqengine_core::load_cap::{LoadCap, combined_cap};
 use haqengine_core::{Cadence, Mode};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The multiplier the automatic cadence starts at: the lowest, so real frames come first and a
 /// higher one is used only when the game cannot hold this one.
@@ -65,12 +65,23 @@ pub fn cadence_step(st: &mut GenState, id: u64, start: Instant, live: Live, crea
         return;
     };
     let Some(last) = st.stats.last_present else { return };
-    let work = start.saturating_duration_since(last);
+    let work = game_work(start, last, st.slept_after);
     let Some(ladder) = st.ladder.as_mut() else { return };
     if let Some(c) = ladder.frame(start, work, hz) {
         st.live_multiplier = effective_multiplier(c.to, created);
         LOG.log(&format!("swapchain {id}: {}", cadence_line(&c, hz)));
     }
+}
+
+/// Whether the cap's sleep comes after the present instead of before it.
+pub fn holds_after_present(low_latency: bool, cap_fps: u32) -> bool {
+    low_latency && cap_fps > 0
+}
+
+/// The game's own time for a frame arriving at `start`: since the last present, without the
+/// sleep that followed it.
+pub fn game_work(start: Instant, last_present: Instant, slept_after: Duration) -> Duration {
+    start.saturating_duration_since(last_present).saturating_sub(slept_after)
 }
 
 /// The cap for this frame: the user's `cap`, lowered by the load cap while the GPU stays busier
@@ -114,6 +125,10 @@ pub fn held_sample(timing: bool, capped: bool, slept: std::time::Duration) -> Op
     (timing && capped).then(|| slept.as_micros().min(u32::MAX as u128) as u32)
 }
 
+fn cap_note() -> &'static str {
+    if crate::state::SETTINGS.low_latency { ", low latency" } else { "" }
+}
+
 /// Holds this real frame until the engine cap's deadline (`cap_fps` 0 is no cap) and returns when
 /// the rest of the present starts.
 pub fn hold_to_cap(st: &mut GenState, id: u64, cap_fps: u32, start: Instant) -> Instant {
@@ -126,11 +141,11 @@ pub fn hold_to_cap(st: &mut GenState, id: u64, cap_fps: u32, start: Instant) -> 
         }
         (fps, Some(c)) if c.fps() != fps => {
             c.set_fps(fps);
-            LOG.log(&format!("swapchain {id}: engine cap {fps} fps"));
+            LOG.log(&format!("swapchain {id}: engine cap {fps} fps{}", cap_note()));
         }
         (fps, None) => {
             st.engine_cap = Some(FrameCap::new(fps));
-            LOG.log(&format!("swapchain {id}: engine cap {fps} fps"));
+            LOG.log(&format!("swapchain {id}: engine cap {fps} fps{}", cap_note()));
         }
         _ => {}
     }
@@ -154,6 +169,22 @@ pub fn hold_to_cap(st: &mut GenState, id: u64, cap_fps: u32, start: Instant) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cap_holds_after_the_present_only_in_low_latency_with_a_cap() {
+        assert!(holds_after_present(true, 45));
+        assert!(!holds_after_present(true, 0));
+        assert!(!holds_after_present(false, 45));
+    }
+
+    #[test]
+    fn game_time_leaves_out_the_sleep_after_the_last_present() {
+        let ms = std::time::Duration::from_millis;
+        let last = Instant::now();
+        assert_eq!(game_work(last + ms(22), last, ms(0)), ms(22));
+        assert_eq!(game_work(last + ms(22), last, ms(12)), ms(10));
+        assert_eq!(game_work(last + ms(5), last, ms(12)), ms(0));
+    }
 
     #[test]
     fn held_counts_only_the_cap_sleep_when_timing() {
